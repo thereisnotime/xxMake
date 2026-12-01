@@ -1,103 +1,34 @@
-# Contributing guidelines
+# Contributing
 
-## Before contributing
+Thanks for helping out. A few rules keep the two projects usable.
 
-Welcome to
-[xxMake](https://github.com/thereisnotime/xxMake)!
-Before sending your pull requests, make sure that you read the whole guidelines.
+## xxMake and xxJust stay in parity
 
-## Contributing
+[xxJust](https://github.com/thereisnotime/xxJust) ships the same targets as justfiles. A new target, variable or behaviour change goes into both repos, with the same name and the same semantics. Open the two pull requests together and link them.
 
-### Contributor
+## Adding a target
 
-Thankyou for considering improvising the solutions in this repository! Being one of our
-contributors, you agree and confirm that:
+1. Put it in the right `##@` section and give it a `## description` on the target line. That comment is what `make help` shows.
+2. Add `.PHONY:` for it.
+3. Use `$(TF_BIN)` / `$(CONTAINER_ENGINE)`, never a hardcoded `terraform` or `docker`.
+4. Third-party tools run in a container through `$(CONTAINER_RUN)`, with the image in a `*_IMAGE ?=` variable at the top of the file, pinned to a real tag (no `latest` if the project publishes versions).
+5. Anything destructive goes through `$(call confirm,...)` so `CONFIRM=yes` works.
+6. If it takes arguments, add it to `ARG_TARGETS` and give it a `USAGE_<target>`.
+7. Add a row to the target table in the folder README, with an example.
+8. Bump `MAKE_VERSION` (keep the `MAKE_VERSION := x.y.z` format, older `update-self` versions parse it) and add a CHANGELOG entry.
 
--   Your work will be distributed under [MIT License](LICENSE.md) once your pull
-    request is merged.
--   You submitted work fulfills the styles and standards of this repository.
+## Checks
 
-### Contribution
+```bash
+make -n -f terraform/Makefile && make -f terraform/Makefile help
+make -n -f docker/Makefile && make -f docker/Makefile help
+TF_BIN=terraform tests/terraform-smoke.sh
+TF_BIN=tofu tests/terraform-smoke.sh
+shellcheck tests/*.sh
+```
 
-Any contribution, from fixing a grammatical errors in a comment to improvising current
-solutions is appriciated.
+CI runs the same, plus a docker smoke test on `tests/docker`.
 
-**New implementation** is welcome as long as the solution improvises the
-`Time Complexity` and/or `Space Complexity` without deteriorating the either of them
-compared to the current solution. But **identical implementation** of an existing
-solution will not be accepted.
+## Commits and license
 
-**Improving comments** are also highly welcome. But **fake pull requests**, like
-_unnecessarily changing the wording, adding 'a' or 'the', etc_ are highly discouraged.
-Such pull requests will be closed immediately and labeled as `invalid`.
-
-1.  If you are a first-time contributor:
-
-    -   Go to
-        [https://github.com/thereisnotime/xxMake](https://github.com/thereisnotime/xxMake)
-        and click the `fork` button to create your own copy of the project.
-
-    -   Clone the project to your local computer:
-        ```
-        git clone https://github.com/<your-username>/xxMake.git
-        ```
-    -   Change the directory:
-
-        ```
-        cd xxMake
-        ```
-
-    -   Add the upstream repository:
-
-        ```
-        git remote add upstream https://github.com/thereisnotime/xxMake.git
-        ```
-
-    -   Now, git remote -v will show two remote repositories named:
-        -   **upstream**: which refers to the original repository in GitHub
-        -   **origin**: which refers to your personal fork
-
-2.  Develop your contribution:
-
-    -   Pull the latest changes from upstream:
-
-        -   ```
-            git checkout master
-            ```
-        -   ```
-            git pull upstream master
-            ```
-
-    -   Create a branch for the feature you want to work on. Since the branch name will
-        appear in the merge message, use a sensible name such as
-        **problem-200-optimization**:
-
-        ```
-        git checkout -b problem-200-optimization
-        ```
-
-    -   Commit locally as you progress
-        (`git add .` and `git commit -m "<you message>"`). Use a self-explanatory
-        commit message.
-
-3.  To submit your contribution:
-
-    -   Push your changes back to your fork on GitHub:
-
-        ```
-        git push origin problem-200-optimization
-        ```
-
-    -   Enter your GitHub username and password (repeat contributors or advanced users
-        can remove this step by connecting to GitHub with SSH).
-
-    -   Go to GitHub. The new branch will show up with a green Pull Request button.
-        Make sure the title and message are clear, concise, and self-explanatory. Then
-        click the button to submit it.
-
-### Other Requirements for Submissions
-
--   Follow the Goals & Philosophy section of the main [README.md](README.md)
--   Most importantly,
-    -   **Be consistent in the use of these guidelines when submitting.**
-    -   Happy coding!
+Short, plain commit messages in the style of the history (`feat: ...`, `fix: ...`). By contributing you agree that your work is released under the [MIT License](LICENSE).
