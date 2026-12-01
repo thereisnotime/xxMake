@@ -71,7 +71,7 @@ jobs:
         env:
           TF_BIN: ${{ matrix.tf_bin }}
           SOPS_SMOKE: required
-        run: tests/terraform-smoke.sh
+        run: tests/smoke-terraform.sh
 
   docker:
     name: Docker smoke

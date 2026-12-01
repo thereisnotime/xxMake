@@ -22,8 +22,8 @@ Thanks for helping out. A few rules keep the two projects usable.
 ```bash
 make -n -f terraform/Makefile && make -f terraform/Makefile help
 make -n -f docker/Makefile && make -f docker/Makefile help
-TF_BIN=terraform tests/terraform-smoke.sh
-TF_BIN=tofu tests/terraform-smoke.sh
+TF_BIN=terraform tests/smoke-terraform.sh
+TF_BIN=tofu tests/smoke-terraform.sh
 shellcheck tests/*.sh
 ```
 

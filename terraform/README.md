@@ -36,7 +36,7 @@ Needs GNU Make 4.x, bash, curl, and podman or docker for the container based tar
 make update-self
 ```
 
-It downloads the latest file to a temp file, checks that it is not empty and has a `MAKE_VERSION` line, compares versions with `sort -V`, and only replaces your copy when the download is newer. GitHub caches raw files for about 5 minutes.
+It downloads the latest file to a temp file, checks that it is not empty and has a `MAKE_VERSION` line, compares versions with `sort -V`, and only replaces your copy when the download is newer. GitHub caches raw files for about 5 minutes. Set `MAKE_REPOSITORY` to update from a fork, or from a `file://` URL when testing.
 
 ## Template mode
 
@@ -259,7 +259,7 @@ Set them in the environment, in `.env` next to where you run make, or on the com
 | `TF_BIN` | `terraform` if on PATH, else `tofu` | |
 | `TF_PLAN_FILE` | `tfplan` | Saved plan used by plan/apply/show |
 | `TF_PARALLELISM` | `20` | |
-| `TF_MORE_ARGS` | `-compact-warnings` | Passed to plan, apply, validate, destroy and refresh |
+| `TF_MORE_ARGS` | `-compact-warnings` | Passed to plan, apply, destroy and refresh |
 | `TF_AUTO_APPROVE` | `false` | `true` adds `-auto-approve` to apply, tapply and destroy. CI only |
 | `TF_LOCK_PLATFORMS` | `linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64` | Used by `lock` |
 | `CONFIRM` | empty | `yes` skips the confirmation prompts |
@@ -267,7 +267,7 @@ Set them in the environment, in `.env` next to where you run make, or on the com
 | `CONTAINER_ENGINE` | `podman` if on PATH, else `docker` | |
 | `SOPS_DECRYPT` | `auto` | `auto`, `true` (must decrypt) or `false` |
 | `SOPS_VAR_FILES` | auto-detected | Encrypted `*.sops.tfvars`, `*.enc.tfvars`, `*.sops.tfvars.json`, `*.enc.tfvars.json` |
-| `SOPS_DOTENV` | `.env.sops` | Encrypted dotenv loaded with `sops exec-env` |
+| `SOPS_DOTENV` | `.env.sops` | Encrypted dotenv, its variables are exported for the binary |
 | `NO_COLOR` | empty | Any value turns colors off. They are also off when stdout is not a terminal |
 | `TFLINT_IMAGE`, `TRIVY_IMAGE`, `CHECKOV_IMAGE`, `KICS_IMAGE`, `SEMGREP_IMAGE`, `MEGALINTER_IMAGE`, `TFDOCS_IMAGE`, `ROVER_IMAGE`, `INFRACOST_IMAGE` | pinned tags | Tool images, all in one block at the top of the file |
 
@@ -297,7 +297,7 @@ make sops-files                          # what was found, and can your key open
 make plan                                # decrypts, plans, cleans up
 ```
 
-**3. Encrypted dotenv.** If `.env.sops` exists, the binary runs under `sops exec-env`, so `TF_VAR_*` values and provider credentials come from it and never touch the disk in plain text.
+**3. Encrypted dotenv.** If `.env.sops` exists, it is decrypted in memory and its variables are exported for the binary, so `TF_VAR_*` values and provider credentials come from it without touching the disk or showing up in the process list. (`sops exec-env` would read `.env.sops` as binary because of the extension, and has no `--input-type`.) `sops-edit` and `sops-encrypt` pass the dotenv type for `*.env.sops` files.
 
 ```mermaid
 sequenceDiagram
@@ -330,13 +330,13 @@ state-backups/
 .env
 ```
 
-`SOPS_DECRYPT=auto` decrypts when it finds files and warns if it can't. `true` makes sops required and turns every failure into an error. `false` leaves sops out completely.
+`SOPS_DECRYPT=auto` decrypts when it finds files, and only warns when sops is missing or a file can't be decrypted. `true` makes sops required and turns every failure into an error, including finding no encrypted files at all. `false` leaves sops out completely.
 
 ## Notes
 
 - **Podman socket.** None of the terraform targets need a container socket. If you use the docker Makefile too, enable it once with `systemctl --user enable --now podman.socket`.
 - **Infracost.** `make cost` needs an API key: either `INFRACOST_API_KEY` in `.env`, or `infracost auth login` once so that `~/.config/infracost/credentials.yml` exists. The directory is mounted into the container when it exists.
-- **Rover** writes `plan.json` (with secrets, if you use SOPS) next to your code; `make clean` removes it.
+- **Rover** decrypts SOPS files like plan does and writes `plan.json` next to your code. With SOPS that file holds the secrets in plain text (it warns you); `make clean` removes it.
 - **SELinux.** Containers run with `--security-opt label=disable` so the project mount works on SELinux hosts and elsewhere, with podman and docker.
 
 ## Migrating from 1.x

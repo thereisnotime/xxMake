@@ -10,7 +10,7 @@
 # `include path/to/Makefile` (template mode). Must stay the first line.
 SELF := $(lastword $(MAKEFILE_LIST))
 
-MAKE_REPOSITORY := https://raw.githubusercontent.com/thereisnotime/xxMake/master/terraform/Makefile
+MAKE_REPOSITORY ?= https://raw.githubusercontent.com/thereisnotime/xxMake/master/terraform/Makefile
 MAKE_VERSION := 2.0.0
 
 SHELL := bash
@@ -58,7 +58,7 @@ $(foreach v,SOPS_AGE_KEY_FILE SOPS_AGE_SSH_PRIVATE_KEY_FILE,\
 # Tool images, bump them here.
 TFLINT_IMAGE ?= ghcr.io/terraform-linters/tflint:v0.66.0
 TRIVY_IMAGE ?= docker.io/aquasec/trivy:0.77.0
-CHECKOV_IMAGE ?= docker.io/bridgecrew/checkov:3.4.14
+CHECKOV_IMAGE ?= docker.io/bridgecrew/checkov:3
 KICS_IMAGE ?= docker.io/checkmarx/kics:v2.2.1
 SEMGREP_IMAGE ?= docker.io/semgrep/semgrep:1.187.0
 MEGALINTER_IMAGE ?= ghcr.io/oxsecurity/megalinter-terraform:v10
@@ -99,10 +99,11 @@ GIT_ROOT = $(shell git rev-parse --show-toplevel 2>/dev/null || pwd)
 # SOPS wrapper. $(call tf,<args>) runs `$(TF_BIN) <args>`. When SOPS is in
 # play it first decrypts SOPS_VAR_FILES into a private temp dir (wiped on
 # exit, also on failure or Ctrl+C) and adds them as -var-file, and runs the
-# binary under `sops exec-env SOPS_DOTENV` when that file exists. Never use
-# it to apply a saved plan: the binary rejects -var-file there.
-# `sops exec-env` picks the format from the file extension and has no
-# --input-type, so it gets a copy of the (still encrypted) dotenv named *.env.
+# exports the variables of SOPS_DOTENV when that file exists. The dotenv is
+# decrypted in memory and exported in the recipe's own shell: nothing on disk,
+# nothing in argv. (`sops exec-env` would read *.env.sops as binary and has no
+# --input-type.) Never use this to apply a saved plan: the binary rejects
+# -var-file there.
 SOPS_OFF := $(filter false no 0,$(SOPS_DECRYPT))
 SOPS_STRICT := $(filter true yes 1,$(SOPS_DECRYPT))
 SOPS_FILES_ON := $(if $(SOPS_OFF),,$(strip $(SOPS_VAR_FILES)))
@@ -110,7 +111,7 @@ SOPS_DOTENV_ON := $(if $(SOPS_OFF),,$(wildcard $(SOPS_DOTENV)))
 SOPS_ON := $(strip $(SOPS_FILES_ON) $(SOPS_DOTENV_ON))
 sops_fail = $(if $(SOPS_STRICT),$(call die,$(1)),$(call warn,$(1) Continuing without it (SOPS_DECRYPT=auto).))
 
-tf = $(if $(SOPS_ON),$(call tf_sops,$(1)),$(TF_BIN) $(1))
+tf = $(if $(SOPS_ON),$(call tf_sops,$(1)),$(if $(SOPS_STRICT),$(call die,SOPS_DECRYPT=true but no encrypted files were found.),$(TF_BIN) $(1)))
 tf_sops = cmd=($(TF_BIN) $(1)); \
 	if command -v sops >/dev/null 2>&1; then \
 		if [ -n "$${XDG_RUNTIME_DIR:-}" ]; then sops_dir=$$(mktemp -d -p "$$XDG_RUNTIME_DIR" xxmake-sops.XXXXXXXX); else sops_dir=$$(mktemp -d -t xxmake-sops.XXXXXXXX); fi; \
@@ -133,9 +134,12 @@ tf_sops = cmd=($(TF_BIN) $(1)); \
 		$(call sops_fail,sops is not installed but SOPS files were found.); \
 	fi; \
 	"$${cmd[@]}"
-sops_dotenv = if sops decrypt --input-type dotenv --output-type dotenv "$(SOPS_DOTENV_ON)" > /dev/null 2> "$$sops_dir/err"; then \
-		cp "$(SOPS_DOTENV_ON)" "$$sops_dir/encrypted.env"; \
-		cmd=(sops exec-env "$$sops_dir/encrypted.env" "$$(printf '%q ' "$${cmd[@]}")"); \
+sops_dotenv = if env_plain=$$(sops decrypt --input-type dotenv --output-type dotenv "$(SOPS_DOTENV_ON)" 2> "$$sops_dir/err"); then \
+		while IFS= read -r line; do \
+			case "$$line" in ''|'$(hash)'*) continue ;; esac; \
+			export "$$line"; \
+		done < <(printf '%s\n' "$$env_plain"); \
+		unset env_plain line; \
 	else \
 		$(call sops_fail,Could not decrypt $(SOPS_DOTENV_ON): $$(grep -m1 . "$$sops_dir/err" || true)); \
 	fi;
@@ -154,7 +158,7 @@ fmt_run = files=(); skipped=(); \
 
 # The encrypted dotenv file needs its type spelled out; tfvars decrypt as binary/json.
 sops_type_fn = sops_type() { \
-	if [ "$$1" = "$(SOPS_DOTENV)" ]; then echo "--input-type dotenv --output-type dotenv"; fi; }
+	case "$$1" in "$(SOPS_DOTENV)"|*.env.sops) echo "--input-type dotenv --output-type dotenv" ;; esac; }
 plan_warning = $(if $(SOPS_ON),$(call warn,$(TF_PLAN_FILE) holds the decrypted secrets in plain text. Never commit it. make apply and make clean delete it.))
 
 # Positional arguments: `make taint aws_instance.web`. Only for the targets
@@ -221,7 +225,7 @@ reconfigure: ## Init and ignore the saved backend config (init -reconfigure)
 .PHONY: validate
 validate: ## Validate the configuration
 	@$(call log,$(TF_BIN) validate)
-	$(TF_BIN) validate $(TF_MORE_ARGS)
+	$(TF_BIN) validate
 
 .PHONY: fmt
 fmt: ## Format all .tf files recursively
@@ -599,6 +603,7 @@ rover: init ## Visualize the plan with Rover on http://localhost:9000 (container
 	@$(call tf,plan $(TF_MORE_ARGS) -out=rover.tfplan)
 	$(TF_BIN) show -json rover.tfplan > plan.json
 	@rm -f rover.tfplan
+	@$(if $(SOPS_ON),$(call warn,plan.json holds the decrypted secrets in plain text. Never commit it. make clean removes it.),:)
 	@$(call log,Rover on http://localhost:9000 (Ctrl+C to stop))
 	@if command -v xdg-open >/dev/null 2>&1; then (sleep 3; xdg-open http://localhost:9000 >/dev/null 2>&1) & fi
 	$(CONTAINER_ENGINE) run --rm $(if $(MAKE_TERMOUT),-it) --security-opt label=disable -p 9000:9000 -v "$(CURDIR)/plan.json:/src/plan.json" $(ROVER_IMAGE) -planJSONPath=plan.json
@@ -657,3 +662,4 @@ help: ## Show this help
 		'$(SELF)'
 
 comma := ,
+hash := \#

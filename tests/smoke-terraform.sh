@@ -2,8 +2,8 @@
 # Smoke test for terraform/Makefile against the provider-free fixture in
 # tests/terraform. Runs in a throwaway copy, so no state lands in the repo.
 #
-#   TF_BIN=terraform tests/terraform-smoke.sh
-#   TF_BIN=tofu      tests/terraform-smoke.sh
+#   TF_BIN=terraform tests/smoke-terraform.sh
+#   TF_BIN=tofu      tests/smoke-terraform.sh
 #
 # The SOPS part needs sops and age-keygen. It is skipped when they are
 # missing, unless SOPS_SMOKE=required (CI sets that).
@@ -68,6 +68,7 @@ if ! command -v sops >/dev/null 2>&1 || ! command -v age-keygen >/dev/null 2>&1;
 else
   step sops-files > files.log
   grep -q "No SOPS files found" files.log || fail "sops-files found files in a clean fixture"
+  must_fail "SOPS_DECRYPT=true without encrypted files" plan SOPS_DECRYPT=true
 
   # Throwaway keys, generated per run and deleted with $work.
   age-keygen -o "$work/key.txt" 2>/dev/null
@@ -122,12 +123,12 @@ EOF
   grep -q "Continuing without it" auto.log || fail "auto mode did not warn about the wrong key"
   rm -f tfplan
 
-  # Encrypted dotenv (TF_VAR_* via sops exec-env), with the tfvars switched off.
+  # Encrypted dotenv (TF_VAR_* exported from memory), with the tfvars switched off.
   printf 'TF_VAR_secret=from-sops-dotenv\n' > .env.sops
   step sops-encrypt .env.sops
   grep -q '^sops_version=' .env.sops || fail ".env.sops is not encrypted"
   step apply TF_AUTO_APPROVE=true SOPS_VAR_FILES=
-  [ "$(out secret)" = "from-sops-dotenv" ] || fail "sops exec-env did not provide TF_VAR_secret"
+  [ "$(out secret)" = "from-sops-dotenv" ] || fail ".env.sops did not provide TF_VAR_secret"
 
   # SOPS_DECRYPT=false ignores everything.
   step apply TF_AUTO_APPROVE=true SOPS_DECRYPT=false
