@@ -39,6 +39,22 @@ TF_LOCK_PLATFORMS ?= linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_a
 CONFIRM ?=
 CLEAN_LOCK ?=
 
+# SOPS. The key settings (SOPS_AGE_KEY_FILE, SOPS_AGE_KEY, SOPS_KMS_ARN,
+# SOPS_PGP_FP, cloud credentials, ...) go in .env and are exported as is.
+# SOPS_DECRYPT: auto = decrypt when encrypted files are found, true = must
+# decrypt (fail otherwise), false = never touch sops.
+SOPS_DECRYPT ?= auto
+SOPS_DOTENV ?= .env.sops
+# A file counts as encrypted only when it carries sops metadata.
+is_sops = grep -qE '"sops"[[:space:]]*:|^sops:|^sops_version=' $(1)
+ifeq ($(origin SOPS_VAR_FILES),undefined)
+SOPS_VAR_FILES := $(shell for f in *.sops.tfvars *.enc.tfvars *.sops.tfvars.json *.enc.tfvars.json; do \
+	[ -f "$$f" ] && $(call is_sops,"$$f") && echo "$$f"; done; true)
+endif
+# Make's include does not expand ~, so do it here.
+$(foreach v,SOPS_AGE_KEY_FILE SOPS_AGE_SSH_PRIVATE_KEY_FILE,\
+  $(if $(filter ~/%,$($(v))),$(eval override $(v) := $(patsubst ~/%,$(HOME)/%,$($(v))))))
+
 # Tool images, bump them here.
 TFLINT_IMAGE ?= ghcr.io/terraform-linters/tflint:v0.66.0
 TRIVY_IMAGE ?= docker.io/aquasec/trivy:0.77.0
@@ -80,9 +96,70 @@ TTY := $(if $(MAKE_TERMOUT),-t)
 CONTAINER_RUN = $(CONTAINER_ENGINE) run --rm $(TTY) --security-opt label=disable -v "$(CURDIR):/src" -w /src
 GIT_ROOT = $(shell git rev-parse --show-toplevel 2>/dev/null || pwd)
 
+# SOPS wrapper. $(call tf,<args>) runs `$(TF_BIN) <args>`. When SOPS is in
+# play it first decrypts SOPS_VAR_FILES into a private temp dir (wiped on
+# exit, also on failure or Ctrl+C) and adds them as -var-file, and runs the
+# binary under `sops exec-env SOPS_DOTENV` when that file exists. Never use
+# it to apply a saved plan: the binary rejects -var-file there.
+# `sops exec-env` picks the format from the file extension and has no
+# --input-type, so it gets a copy of the (still encrypted) dotenv named *.env.
+SOPS_OFF := $(filter false no 0,$(SOPS_DECRYPT))
+SOPS_STRICT := $(filter true yes 1,$(SOPS_DECRYPT))
+SOPS_FILES_ON := $(if $(SOPS_OFF),,$(strip $(SOPS_VAR_FILES)))
+SOPS_DOTENV_ON := $(if $(SOPS_OFF),,$(wildcard $(SOPS_DOTENV)))
+SOPS_ON := $(strip $(SOPS_FILES_ON) $(SOPS_DOTENV_ON))
+sops_fail = $(if $(SOPS_STRICT),$(call die,$(1)),$(call warn,$(1) Continuing without it (SOPS_DECRYPT=auto).))
+
+tf = $(if $(SOPS_ON),$(call tf_sops,$(1)),$(TF_BIN) $(1))
+tf_sops = cmd=($(TF_BIN) $(1)); \
+	if command -v sops >/dev/null 2>&1; then \
+		if [ -n "$${XDG_RUNTIME_DIR:-}" ]; then sops_dir=$$(mktemp -d -p "$$XDG_RUNTIME_DIR" xxmake-sops.XXXXXXXX); else sops_dir=$$(mktemp -d -t xxmake-sops.XXXXXXXX); fi; \
+		chmod 700 "$$sops_dir"; \
+		trap 'rm -rf "$$sops_dir"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; \
+		n=0; \
+		for f in $(SOPS_FILES_ON); do \
+			n=$$((n + 1)); \
+			case "$$f" in *.json) ext=tfvars.json ;; *) ext=tfvars ;; esac; \
+			out="$$sops_dir/$$n.$$ext"; \
+			if sops decrypt "$$f" > "$$out" 2> "$$sops_dir/err"; then \
+				cmd+=("-var-file=$$out"); \
+			else \
+				rm -f "$$out"; \
+				$(call sops_fail,Could not decrypt $$f: $$(grep -m1 . "$$sops_dir/err" || true)); \
+			fi; \
+		done; \
+		$(if $(SOPS_DOTENV_ON),$(sops_dotenv)) \
+	else \
+		$(call sops_fail,sops is not installed but SOPS files were found.); \
+	fi; \
+	"$${cmd[@]}"
+sops_dotenv = if sops decrypt --input-type dotenv --output-type dotenv "$(SOPS_DOTENV_ON)" > /dev/null 2> "$$sops_dir/err"; then \
+		cp "$(SOPS_DOTENV_ON)" "$$sops_dir/encrypted.env"; \
+		cmd=(sops exec-env "$$sops_dir/encrypted.env" "$$(printf '%q ' "$${cmd[@]}")"); \
+	else \
+		$(call sops_fail,Could not decrypt $(SOPS_DOTENV_ON): $$(grep -m1 . "$$sops_dir/err" || true)); \
+	fi;
+# fmt also parses *.tfvars, and an encrypted one is JSON, not HCL. When any
+# exist, format an explicit file list without them; else plain fmt -recursive.
+fmt_run = files=(); skipped=(); \
+	while IFS= read -r -d '' f; do \
+		if [[ "$$f" == *.tfvars ]] && $(call is_sops,"$$f"); then skipped+=("$$f"); else files+=("$$f"); fi; \
+	done < <(find . \( -name .terraform -o -name .git \) -prune -o -type f \( -name '*.tf' -o -name '*.tfvars' -o -name '*.tftest.hcl' \) -print0); \
+	if [ $${\#skipped[@]} -eq 0 ]; then \
+		$(TF_BIN) fmt $(1) -recursive; \
+	else \
+		echo "Skipping encrypted: $${skipped[*]}"; \
+		$(TF_BIN) fmt $(1) "$${files[@]}"; \
+	fi
+
+# The encrypted dotenv file needs its type spelled out; tfvars decrypt as binary/json.
+sops_type_fn = sops_type() { \
+	if [ "$$1" = "$(SOPS_DOTENV)" ]; then echo "--input-type dotenv --output-type dotenv"; fi; }
+plan_warning = $(if $(SOPS_ON),$(call warn,$(TF_PLAN_FILE) holds the decrypted secrets in plain text. Never commit it. make apply and make clean delete it.))
+
 # Positional arguments: `make taint aws_instance.web`. Only for the targets
 # below, so a typo anywhere else still fails. ARGS="..." works as well.
-ARG_TARGETS := taint untaint taintm untaintm tplan tapply rmstate mvstate statepush import state-show ws-select ws-new unlock
+ARG_TARGETS := taint untaint taintm untaintm tplan tapply rmstate mvstate statepush import state-show ws-select ws-new unlock sops-edit sops-encrypt sops-decrypt
 ifneq ($(filter $(firstword $(MAKECMDGOALS)),$(ARG_TARGETS)),)
   ARGS := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
   ifneq ($(strip $(ARGS)),)
@@ -105,6 +182,9 @@ USAGE_import := ADDR ID
 USAGE_state-show := ADDR
 USAGE_ws-select := NAME
 USAGE_ws-new := NAME
+USAGE_sops-edit := FILE
+USAGE_sops-encrypt := FILE
+USAGE_sops-decrypt := FILE
 ARG_COUNT_mvstate := 2
 ARG_COUNT_import := 2
 $(foreach g,$(filter $(MAKECMDGOALS),$(filter-out unlock,$(ARG_TARGETS))),\
@@ -146,17 +226,17 @@ validate: ## Validate the configuration
 .PHONY: fmt
 fmt: ## Format all .tf files recursively
 	@$(call log,$(TF_BIN) fmt)
-	$(TF_BIN) fmt -recursive
+	@$(call fmt_run,)
 
 .PHONY: fmt-check
 fmt-check: ## Check formatting without changing files (CI)
 	@$(call log,$(TF_BIN) fmt -check)
-	$(TF_BIN) fmt -check -recursive -diff
+	@$(call fmt_run,-check -diff)
 
 .PHONY: test
 test: ## Run the native test framework (*.tftest.hcl)
 	@$(call log,$(TF_BIN) test)
-	@$(TF_BIN) test
+	@$(call tf,test)
 
 .PHONY: version
 version: ## Show xxMake, TF_BIN and container engine versions
@@ -184,7 +264,14 @@ req: ## Check local requirements
 	else \
 		printf '%bMISSING%b %s (needed by the container based targets)\n' '$(RED)' '$(DEFAULT)' "$(CONTAINER_ENGINE)"; missing=1; \
 	fi; \
-	for tool in fzf dot tfk8s aws gcloud az; do \
+	if [ -n "$(SOPS_STRICT)" ]; then \
+		if command -v sops >/dev/null 2>&1; then \
+			printf '%bOK%b      sops (required: SOPS_DECRYPT=$(SOPS_DECRYPT))\n' '$(GREEN)' '$(DEFAULT)'; \
+		else \
+			printf '%bMISSING%b sops (required: SOPS_DECRYPT=$(SOPS_DECRYPT))\n' '$(RED)' '$(DEFAULT)'; missing=1; \
+		fi; \
+	fi; \
+	for tool in fzf dot tfk8s sops age aws gcloud az; do \
 		if command -v $$tool >/dev/null 2>&1; then \
 			printf '%bfound%b   %s (optional)\n' '$(GREEN)' '$(DEFAULT)' "$$tool"; \
 		else \
@@ -199,7 +286,8 @@ req: ## Check local requirements
 .PHONY: plan
 plan: init fmt ## Plan and save it to TF_PLAN_FILE
 	@$(call log,$(TF_BIN) plan -out=$(TF_PLAN_FILE))
-	@$(TF_BIN) plan -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) -out=$(TF_PLAN_FILE)
+	@$(call tf,plan -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) -out=$(TF_PLAN_FILE))
+	@$(plan_warning)
 	@printf '\n%bSaved plan to %s. Review it, then run `make apply`.%b\n' '$(YELLOW)' "$(TF_PLAN_FILE)" '$(DEFAULT)'
 
 .PHONY: apply
@@ -210,35 +298,37 @@ apply: init ## Apply the saved plan if there is one, else apply interactively
 		rm -f "$(TF_PLAN_FILE)"; \
 	else \
 		$(call log,No saved plan; running an interactive $(TF_BIN) apply); \
-		$(TF_BIN) apply -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(AUTO_APPROVE); \
+		$(call tf,apply -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(AUTO_APPROVE)); \
 	fi
 
 .PHONY: tplan
 tplan: init ## Targeted plan into TF_PLAN_FILE: make tplan ADDR...
 	@$(call warn,-target also pulls in everything the targets depend on. Use it for exceptions only.)
-	@$(TF_BIN) plan -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(foreach a,$(ARGS),-target='$(a)') -out=$(TF_PLAN_FILE)
+	@$(call tf,plan -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(foreach a,$(ARGS),-target='$(a)') -out=$(TF_PLAN_FILE))
+	@$(plan_warning)
 	@printf '\n%bSaved targeted plan to %s. Review it, then run `make apply`.%b\n' '$(YELLOW)' "$(TF_PLAN_FILE)" '$(DEFAULT)'
 
 .PHONY: tapply
 tapply: init ## Interactive targeted apply: make tapply ADDR...
 	@$(call warn,-target also pulls in everything the targets depend on. Use it for exceptions only.)
-	@$(TF_BIN) apply -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(AUTO_APPROVE) $(foreach a,$(ARGS),-target='$(a)')
+	@$(call tf,apply -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(AUTO_APPROVE) $(foreach a,$(ARGS),-target='$(a)'))
 
 .PHONY: plan-destroy
 plan-destroy: init ## Plan a destroy into TF_PLAN_FILE (then `make apply`)
 	@$(call log,$(TF_BIN) plan -destroy -out=$(TF_PLAN_FILE))
-	@$(TF_BIN) plan -destroy -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) -out=$(TF_PLAN_FILE)
+	@$(call tf,plan -destroy -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) -out=$(TF_PLAN_FILE))
+	@$(plan_warning)
 	@printf '\n%bSaved destroy plan to %s. Review it, then run `make apply`.%b\n' '$(YELLOW)' "$(TF_PLAN_FILE)" '$(DEFAULT)'
 
 .PHONY: destroy
 destroy: init ## Interactive destroy
 	@$(call log,$(TF_BIN) destroy)
-	@$(TF_BIN) destroy -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(AUTO_APPROVE)
+	@$(call tf,destroy -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(AUTO_APPROVE))
 
 .PHONY: refresh
 refresh: init ## Sync state with real infrastructure (apply -refresh-only)
 	@$(call log,$(TF_BIN) apply -refresh-only)
-	@$(TF_BIN) apply -refresh-only -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS)
+	@$(call tf,apply -refresh-only -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS))
 
 .PHONY: all
 all: init fmt validate plan ## init, fmt, validate and plan (never applies)
@@ -290,7 +380,7 @@ mvstate: ## Move/rename a resource in the state: make mvstate SRC DST
 .PHONY: import
 import: init ## Import an existing object: make import ADDR ID
 	@$(call log,$(TF_BIN) import $(ARGS))
-	@$(TF_BIN) import $(QARGS)
+	@$(call tf,import $(QARGS))
 
 .PHONY: taint
 taint: ## Mark resources for replacement: make taint ADDR...
@@ -333,6 +423,69 @@ unlock: ## Force-unlock the state; detects the lock ID if none given: make unloc
 	echo "Lock ID: $$id"; \
 	$(call confirm,Force-unlock state lock $$id? Make sure nobody else is running $(TF_BIN).); \
 	$(TF_BIN) force-unlock -force "$$id"
+
+#########################################
+##@ Secrets (SOPS)
+#########################################
+.PHONY: sops-files
+sops-files: ## List detected encrypted files and whether the current key opens them
+	@$(sops_type_fn); \
+	files='$(strip $(SOPS_VAR_FILES) $(wildcard $(SOPS_DOTENV)))'; \
+	if [ -z "$$files" ]; then echo "No SOPS files found (*.sops.tfvars, *.enc.tfvars, *.sops.tfvars.json, *.enc.tfvars.json, $(SOPS_DOTENV))."; exit 0; fi; \
+	has_sops=$$(command -v sops >/dev/null 2>&1 && echo 1 || true); \
+	for f in $$files; do \
+		if [ -z "$$has_sops" ]; then \
+			printf '%b?%b  %s (sops not installed)\n' '$(YELLOW)' '$(DEFAULT)' "$$f"; \
+		elif sops decrypt $$(sops_type "$$f") "$$f" >/dev/null 2>&1; then \
+			printf '%bok%b %s\n' '$(GREEN)' '$(DEFAULT)' "$$f"; \
+		else \
+			printf '%b!!%b %s (cannot decrypt with the current key)\n' '$(RED)' '$(DEFAULT)' "$$f"; \
+		fi; \
+	done; \
+	echo "SOPS_DECRYPT=$(SOPS_DECRYPT)"
+
+.PHONY: sops-check
+sops-check: ## Fail if sops is missing or a detected file cannot be decrypted
+	@command -v sops >/dev/null 2>&1 || $(call die,sops is not installed: https://github.com/getsops/sops)
+	@$(sops_type_fn); \
+	failed=0; \
+	for f in $(SOPS_VAR_FILES) $(wildcard $(SOPS_DOTENV)); do \
+		if sops decrypt $$(sops_type "$$f") "$$f" >/dev/null 2>&1; then \
+			printf '%bok%b %s\n' '$(GREEN)' '$(DEFAULT)' "$$f"; \
+		else \
+			printf '%b!!%b %s (cannot decrypt with the current key)\n' '$(RED)' '$(DEFAULT)' "$$f"; failed=1; \
+		fi; \
+	done; \
+	exit $$failed
+
+.PHONY: sops-edit
+sops-edit: ## Edit an encrypted file in EDITOR: make sops-edit FILE
+	@command -v sops >/dev/null 2>&1 || $(call die,sops is not installed: https://github.com/getsops/sops)
+	@$(sops_type_fn); for f in $(QARGS); do sops edit $$(sops_type "$$f") "$$f"; done
+
+.PHONY: sops-encrypt
+sops-encrypt: ## Encrypt a file in place using the .sops.yaml rules: make sops-encrypt FILE
+	@command -v sops >/dev/null 2>&1 || $(call die,sops is not installed: https://github.com/getsops/sops)
+	@for f in $(QARGS); do \
+		[ -f "$$f" ] || $(call die,$$f does not exist); \
+		if $(call is_sops,"$$f"); then $(call die,$$f is already encrypted. Use: make sops-edit $$f); fi; \
+	done; \
+	dir=$$PWD; rules=""; \
+	while :; do \
+		if [ -f "$$dir/.sops.yaml" ] || [ -f "$$dir/.sops.yml" ]; then rules=1; break; fi; \
+		[ "$$dir" = / ] && break; dir=$$(dirname "$$dir"); \
+	done; \
+	if [ -z "$$rules" ] && [ -z "$${SOPS_AGE_RECIPIENTS:-}$${SOPS_KMS_ARN:-}$${SOPS_PGP_FP:-}$${SOPS_GCP_KMS_IDS:-}$${SOPS_AZURE_KEYVAULT_URLS:-}$${SOPS_HC_VAULT_URIS:-}" ]; then \
+		$(call die,No .sops.yaml creation rules found and no key set (SOPS_AGE_RECIPIENTS / SOPS_KMS_ARN / SOPS_PGP_FP / ...)); \
+	fi
+	@$(sops_type_fn); for f in $(QARGS); do sops encrypt $$(sops_type "$$f") -i "$$f"; done
+	@$(call log,Encrypted $(ARGS))
+
+.PHONY: sops-decrypt
+sops-decrypt: ## Print a decrypted file to stdout (never to disk): make sops-decrypt FILE
+	@command -v sops >/dev/null 2>&1 || $(call die,sops is not installed: https://github.com/getsops/sops)
+	@$(call confirm,Print the decrypted contents of $(ARGS) to the terminal?)
+	@$(sops_type_fn); for f in $(QARGS); do sops decrypt $$(sops_type "$$f") "$$f"; done
 
 #########################################
 ##@ Workspaces
@@ -384,7 +537,7 @@ info: ## Show version, providers, workspaces, state and outputs
 
 .PHONY: console
 console: ## Open the interactive console
-	@$(TF_BIN) console
+	@$(call tf,console)
 
 .PHONY: graph
 graph: ## Render the dependency graph to graph.svg (needs graphviz)
@@ -443,7 +596,7 @@ docs: ## Inject a terraform-docs table into README.md (container)
 
 .PHONY: rover
 rover: init ## Visualize the plan with Rover on http://localhost:9000 (container)
-	@$(TF_BIN) plan $(TF_MORE_ARGS) -out=rover.tfplan
+	@$(call tf,plan $(TF_MORE_ARGS) -out=rover.tfplan)
 	$(TF_BIN) show -json rover.tfplan > plan.json
 	@rm -f rover.tfplan
 	@$(call log,Rover on http://localhost:9000 (Ctrl+C to stop))

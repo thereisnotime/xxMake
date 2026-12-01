@@ -9,6 +9,13 @@ variable "name" {
   default = "xxmake"
 }
 
+# Set by the SOPS smoke test from an encrypted secrets.sops.tfvars.
+variable "secret" {
+  type      = string
+  default   = "not-set"
+  sensitive = true
+}
+
 resource "terraform_data" "smoke" {
   input = var.name
 }
@@ -24,4 +31,9 @@ output "smoke" {
 
 output "echo" {
   value = module.echo.value
+}
+
+output "secret" {
+  value     = var.secret
+  sensitive = true
 }

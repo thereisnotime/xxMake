@@ -34,6 +34,11 @@ jobs:
       fail-fast: false
       matrix:
         tf_bin: [terraform, tofu]
+    env:
+      SOPS_VERSION: v3.13.3
+      SOPS_SHA256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
+      AGE_VERSION: v1.4.0
+      AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
     steps:
       - uses: actions/checkout@v7
 
@@ -49,9 +54,23 @@ jobs:
           tofu_version: 1.13.11
           tofu_wrapper: false
 
+      - name: Install sops and age
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o sops "https://github.com/getsops/sops/releases/download/${SOPS_VERSION}/sops-${SOPS_VERSION}.linux.amd64"
+          echo "${SOPS_SHA256}  sops" | sha256sum -c -
+          install -m 0755 sops "$HOME/.local/bin/sops"
+          curl -fsSL -o age.tar.gz "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz"
+          echo "${AGE_SHA256}  age.tar.gz" | sha256sum -c -
+          tar -xzf age.tar.gz
+          install -m 0755 age/age age/age-keygen "$HOME/.local/bin/"
+          rm -rf sops age age.tar.gz
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
       - name: Smoke test
         env:
           TF_BIN: ${{ matrix.tf_bin }}
+          SOPS_SMOKE: required
         run: tests/terraform-smoke.sh
 
   docker:
