@@ -9,7 +9,7 @@ A rewrite of both Makefiles. xxMake and [xxJust](https://github.com/thereisnotim
 - Works with Terraform and OpenTofu (`TF_BIN`, auto-detected).
 - Safe plan/apply: `plan` saves `tfplan`, `apply` applies it and deletes it, otherwise runs an interactive apply. `-auto-approve` is gone unless `TF_AUTO_APPROVE=true`.
 - `all` stops after the plan.
-- SOPS support: encrypted `*.sops.tfvars` / `*.enc.tfvars` (+ `.json`) and `.env.sops` are decrypted on the fly; new `sops-files`, `sops-check`, `sops-edit`, `sops-encrypt` and `sops-decrypt` targets.
+- SOPS support: encrypted `*.sops.tfvars` / `*.enc.tfvars` (+ `.json`) and `.env.sops` are decrypted on the fly (dotenv in memory); new `sops-files`, `sops-check`, `sops-edit`, `sops-encrypt` and `sops-decrypt` targets.
 - New targets: `reconfigure`, `fmt-check`, `test`, `version`, `tplan`, `plan-destroy`, `state-show`, `ws`, `ws-select`, `ws-new`, `output`, `show`, `lint` (tflint), `trivy`, `checkov`, `scan`, `lock`.
 - Positional arguments (`make taint ADDR`) only for the targets that take them, so typos still fail; `ARGS="..."` works too. Missing arguments fail before anything runs.
 - `refresh` uses `apply -refresh-only`; `tapply` is interactive; `unlock` accepts a lock ID.
@@ -20,10 +20,10 @@ A rewrite of both Makefiles. xxMake and [xxJust](https://github.com/thereisnotim
 ### docker
 
 - Works with podman and docker (`CONTAINER_ENGINE`, auto-detected), including the API socket for `test` and `dive`.
-- Sensible defaults: image name from the folder, `docker.io` registry, OCI labels and a `:GIT_SHA` tag on build.
+- Sensible defaults: image name from the folder, OCI labels and a `:GIT_SHA` tag on build. `build` creates local `IMAGE_NAME:{IMAGE_TAG,GIT_SHA}`; `tag`/`push`/`pull` use `REGISTRY/IMAGE_NAME:...` (`docker.io` by default).
 - New targets: `build-nc`, `build-multi`, `shell`, `exec`, `login`, `tag`, `sbom`, `history`, `size`, `up`, `down`, `logs`, `ps`, `prune`, `version`, `req`.
-- `lint` runs hadolint; `test` runs container-structure-test from `tests/test.yml`; `trivy`/`scan` works without a socket on podman.
-- `clean` removes the built tags, after asking.
+- `lint` runs hadolint; `test` runs container-structure-test from `tests/test.yml`; `trivy`, `sbom` and `dive` scan a saved tar on podman, so no socket is needed.
+- `clean` removes the local and registry tags, after asking.
 
 ### Both
 

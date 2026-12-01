@@ -33,7 +33,7 @@ It uses podman when it is on your PATH and docker otherwise. Set `CONTAINER_ENGI
 make update-self
 ```
 
-The new file is downloaded to a temp file, checked (not empty, has a `MAKE_VERSION` line) and only replaces yours when it is newer by `sort -V`. GitHub caches raw files for about 5 minutes.
+The new file is downloaded to a temp file, checked (not empty, has a `MAKE_VERSION` line) and only replaces yours when it is newer by `sort -V`. GitHub caches raw files for about 5 minutes. Set `MAKE_REPOSITORY` to update from a fork, or from a `file://` URL when testing.
 
 ## Template mode
 
@@ -105,7 +105,7 @@ flowchart LR
     class maint maint
 ```
 
-The image is `REGISTRY/IMAGE_NAME:IMAGE_TAG`, by default `docker.io/<folder name>:latest`. Inside a git repo, `build` also tags it with the short commit SHA. Targets marked with ⚠ ask first; `CONFIRM=yes` skips the question.
+`build` creates the local image `IMAGE_NAME:IMAGE_TAG` (the folder name and `latest` by default) and, inside a git repo, `IMAGE_NAME:GIT_SHA`. run, test and the scanners use the local image. `tag` copies both to `REGISTRY/IMAGE_NAME:...`, which `push` and `pull` use. Targets marked with ⚠ ask first; `CONFIRM=yes` skips the question.
 
 ### 🏗️ Build
 
@@ -130,16 +130,16 @@ The image is `REGISTRY/IMAGE_NAME:IMAGE_TAG`, by default `docker.io/<folder name
 | Target | What it does | Example |
 | --- | --- | --- |
 | `login` | Logs in to `REGISTRY` | `make login REGISTRY=ghcr.io` |
-| `tag` | Tags a local `IMAGE_NAME:IMAGE_TAG` (built by something else) as the full ref and `:GIT_SHA` | `make tag` |
-| `push` | Pushes `:IMAGE_TAG` and `:GIT_SHA` | `make push REGISTRY=ghcr.io/me` |
-| `pull` | Pulls the image | `make pull` |
+| `tag` | Tags the local `:IMAGE_TAG` and `:GIT_SHA` as `REGISTRY/IMAGE_NAME:...` | `make tag REGISTRY=ghcr.io/me` |
+| `push` | Runs `tag`, then pushes `REGISTRY/IMAGE_NAME:IMAGE_TAG` and `:GIT_SHA` | `make push REGISTRY=ghcr.io/me` |
+| `pull` | Pulls `REGISTRY/IMAGE_NAME:IMAGE_TAG` and tags it locally so `run` works | `make pull` |
 
 ### 🛡️ Quality & Security
 
 | Target | What it does | Example |
 | --- | --- | --- |
 | `lint` | hadolint on `DOCKERFILE` (picks up `.hadolint.yaml`) | `make lint` |
-| `megalint` | MegaLinter ci_light flavor on the whole repo (slow) | `make megalint` |
+| `megalint` | MegaLinter on the whole repo (slow) | `make megalint` |
 | `test` | container-structure-test with `tests/test.yml` | `make test` |
 | `trivy` | Vulnerability scan of the image | `make trivy` |
 | `scan` | Alias for `trivy` | `make scan` |
@@ -172,7 +172,7 @@ commandTests:
 
 | Target | What it does | Example |
 | --- | --- | --- |
-| `clean` ⚠ | Removes the `:IMAGE_TAG` and `:GIT_SHA` tags of the image | `make clean` |
+| `clean` ⚠ | Removes the local and `REGISTRY` tags (`:IMAGE_TAG` and `:GIT_SHA`) | `make clean` |
 | `prune` ⚠ | Removes dangling images and stopped containers (all of them, not only this project's) | `make prune` |
 | `version` | xxMake and engine versions | `make version` |
 | `req` | Checks the engine, the socket and compose | `make req` |
@@ -187,7 +187,7 @@ Environment, `.env` (optional) or command line all work.
 | --- | --- | --- |
 | `IMAGE_NAME` | folder name, lowercased | |
 | `IMAGE_TAG` | `latest` | |
-| `REGISTRY` | `docker.io` | Include your namespace, e.g. `ghcr.io/me` |
+| `REGISTRY` | `docker.io` | Only used by tag, push and pull. Include your namespace, e.g. `ghcr.io/me` |
 | `DOCKERFILE` | `Dockerfile` | |
 | `BUILD_CONTEXT` | `.` | |
 | `BUILD_ARGS` | empty | Extra build flags, e.g. `--build-arg VERSION=1.2.0` |
@@ -196,15 +196,15 @@ Environment, `.env` (optional) or command line all work.
 | `COMPOSE_FILE` | `compose.yaml` | |
 | `CONTAINER_NAME` | `IMAGE_NAME` | Used by `run` and `exec` |
 | `CONTAINER_ENGINE` | `podman` if on PATH, else `docker` | |
-| `CONTAINER_SOCK` | podman: `$XDG_RUNTIME_DIR/podman/podman.sock` (or `/run/podman/podman.sock`), docker: `/var/run/docker.sock` | Mounted into `test` and `dive` |
+| `CONTAINER_SOCK` | podman: `$XDG_RUNTIME_DIR/podman/podman.sock` (or `/run/podman/podman.sock`), docker: `/var/run/docker.sock` | Mounted into `test`, and into trivy, sbom and dive with docker |
 | `CONFIRM` | empty | `yes` skips prompts |
 | `NO_COLOR` | empty | Any value turns colors off |
 | `HADOLINT_IMAGE`, `CST_IMAGE`, `TRIVY_IMAGE`, `DIVE_IMAGE`, `MEGALINTER_IMAGE` | pinned tags | Tool images, at the top of the file |
 
 ## Notes
 
-- **Podman socket.** `test` and `dive` talk to the engine through its API socket. With rootless podman, enable it once: `systemctl --user enable --now podman.socket`. `make req` tells you if it is missing.
-- **trivy and sbom** don't need the socket with podman: the image is saved to a tar in a temp dir and scanned with `--input`.
+- **Podman socket.** `test` talks to the engine through its API socket. With rootless podman, enable it once: `systemctl --user enable --now podman.socket`. `make req` tells you if it is missing.
+- **trivy, sbom and dive** don't need the socket with podman: the image is saved to a tar in a temp dir and scanned from there (`--input` for trivy, `docker-archive://` for dive). The tool images have no podman binary, so dive's `--source podman` can't work in a container. With docker they use the socket.
 - **Multi-arch with podman** needs `qemu-user-static` for foreign platforms. Push the result with `podman manifest push --all <image>`. With docker, buildx keeps the result in its cache; add `BUILD_ARGS=--push` to push it straight away.
 - **SELinux.** Tool containers run with `--security-opt label=disable`, which works with podman and docker, with and without SELinux.
 

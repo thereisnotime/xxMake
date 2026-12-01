@@ -10,7 +10,7 @@
 # `include path/to/Makefile` (template mode). Must stay the first line.
 SELF := $(lastword $(MAKEFILE_LIST))
 
-MAKE_REPOSITORY := https://raw.githubusercontent.com/thereisnotime/xxMake/master/docker/Makefile
+MAKE_REPOSITORY ?=https://raw.githubusercontent.com/thereisnotime/xxMake/master/docker/Makefile
 MAKE_VERSION := 2.0.0
 
 SHELL := bash
@@ -56,10 +56,14 @@ HADOLINT_IMAGE ?= docker.io/hadolint/hadolint:v2.15.1
 CST_IMAGE ?= ghcr.io/googlecontainertools/container-structure-test:1.22.1
 TRIVY_IMAGE ?= docker.io/aquasec/trivy:0.77.0
 DIVE_IMAGE ?= docker.io/wagoodman/dive:v0.13
-MEGALINTER_IMAGE ?= ghcr.io/oxsecurity/megalinter-ci_light:v10
+MEGALINTER_IMAGE ?= ghcr.io/oxsecurity/megalinter:v10
 
-IMAGE := $(REGISTRY)/$(IMAGE_NAME):$(IMAGE_TAG)
-IMAGE_SHA := $(if $(GIT_SHA),$(REGISTRY)/$(IMAGE_NAME):$(GIT_SHA))
+# Local refs are what build creates and run/test/scan use; the REGISTRY refs
+# are created by tag and used by push/pull.
+IMAGE := $(IMAGE_NAME):$(IMAGE_TAG)
+IMAGE_SHA := $(if $(GIT_SHA),$(IMAGE_NAME):$(GIT_SHA))
+REMOTE_IMAGE := $(REGISTRY)/$(IMAGE_NAME):$(IMAGE_TAG)
+REMOTE_IMAGE_SHA := $(if $(GIT_SHA),$(REGISTRY)/$(IMAGE_NAME):$(GIT_SHA))
 
 #########################################
 # Internals
@@ -101,16 +105,17 @@ BUILD_FLAGS = -f "$(DOCKERFILE)" \
 	$(if $(GIT_URL),--label org.opencontainers.image.source=$(GIT_URL)) \
 	$(BUILD_ARGS)
 
-# trivy against the local image. With podman the image is saved to a tar and
-# scanned with --input, so no socket is needed.
-define trivy_image
-	@$(CONTAINER_ENGINE) image inspect "$(IMAGE)" >/dev/null 2>&1 || $(call die,$(IMAGE) not found. Run `make build` first.)
+# Run a tool against the local image. $(1) runs with podman: the image is
+# saved to /scan/image.tar, so no socket is needed (the tool images have no
+# podman binary). $(2) runs with docker, with the docker socket mounted.
+define with_image
+	@$(CONTAINER_ENGINE) image inspect "$(IMAGE)" >/dev/null 2>&1 || $(call die,$(IMAGE) not found. Run make build first.)
 	@if [ -n "$(IS_PODMAN)" ]; then \
 		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		$(CONTAINER_ENGINE) save -o "$$tmp/image.tar" "$(IMAGE)"; \
-		$(CONTAINER_RUN) -v "$$tmp:/scan" $(TRIVY_IMAGE) image --input /scan/image.tar $(1); \
+		$(CONTAINER_RUN) -v "$$tmp:/scan" $(1); \
 	else \
-		$(CONTAINER_RUN) -v "$(CONTAINER_SOCK):/var/run/docker.sock" $(TRIVY_IMAGE) image $(1) "$(IMAGE)"; \
+		$(CONTAINER_RUN) -v "$(CONTAINER_SOCK):/var/run/docker.sock" $(2); \
 	fi
 endef
 
@@ -133,9 +138,9 @@ build-multi: ## Build for all PLATFORMS (podman manifest / docker buildx)
 ifneq ($(IS_PODMAN),)
 	@$(CONTAINER_ENGINE) manifest rm "$(IMAGE)" >/dev/null 2>&1 || $(CONTAINER_ENGINE) rmi "$(IMAGE)" >/dev/null 2>&1 || true
 	$(CONTAINER_ENGINE) build --platform $(PLATFORMS) --manifest "$(IMAGE)" $(BUILD_FLAGS) $(BUILD_CONTEXT)
-	@echo "Push it with: $(CONTAINER_ENGINE) manifest push --all $(IMAGE)"
+	@echo "Push it with: $(CONTAINER_ENGINE) manifest push --all $(IMAGE) docker://$(REMOTE_IMAGE)"
 else
-	$(CONTAINER_ENGINE) buildx build --platform $(PLATFORMS) $(BUILD_FLAGS) -t "$(IMAGE)" $(if $(IMAGE_SHA),-t "$(IMAGE_SHA)") $(BUILD_CONTEXT)
+	$(CONTAINER_ENGINE) buildx build --platform $(PLATFORMS) $(BUILD_FLAGS) -t "$(REMOTE_IMAGE)" $(if $(REMOTE_IMAGE_SHA),-t "$(REMOTE_IMAGE_SHA)") $(BUILD_CONTEXT)
 	@echo "buildx keeps multi-platform results in its cache. Add BUILD_ARGS=--push to push them."
 endif
 
@@ -166,21 +171,22 @@ exec: ## Open a shell in the running CONTAINER_NAME
 #########################################
 .PHONY: login
 login: ## Log in to REGISTRY
-	$(CONTAINER_ENGINE) login $(REGISTRY)
+	$(CONTAINER_ENGINE) login $(firstword $(subst /, ,$(REGISTRY)))
 
 .PHONY: tag
-tag: ## Tag a local IMAGE_NAME:IMAGE_TAG (built elsewhere) as IMAGE and :GIT_SHA
-	$(CONTAINER_ENGINE) tag "$(IMAGE_NAME):$(IMAGE_TAG)" "$(IMAGE)"
-	$(if $(IMAGE_SHA),$(CONTAINER_ENGINE) tag "$(IMAGE_NAME):$(IMAGE_TAG)" "$(IMAGE_SHA)")
+tag: ## Tag the local image as REGISTRY/IMAGE_NAME:IMAGE_TAG and :GIT_SHA
+	$(CONTAINER_ENGINE) tag "$(IMAGE)" "$(REMOTE_IMAGE)"
+	$(if $(IMAGE_SHA),@if $(CONTAINER_ENGINE) image inspect "$(IMAGE_SHA)" >/dev/null 2>&1; then $(CONTAINER_ENGINE) tag "$(IMAGE_SHA)" "$(REMOTE_IMAGE_SHA)"; else $(call warn,$(IMAGE_SHA) not built so not tagged); fi)
 
 .PHONY: push
-push: ## Push IMAGE and the :GIT_SHA tag
-	$(CONTAINER_ENGINE) push "$(IMAGE)"
-	$(if $(IMAGE_SHA),@if $(CONTAINER_ENGINE) image inspect "$(IMAGE_SHA)" >/dev/null 2>&1; then $(CONTAINER_ENGINE) push "$(IMAGE_SHA)"; else $(call warn,$(IMAGE_SHA) not built; skipping it); fi)
+push: tag ## Tag, then push REGISTRY/IMAGE_NAME:IMAGE_TAG and :GIT_SHA
+	$(CONTAINER_ENGINE) push "$(REMOTE_IMAGE)"
+	$(if $(REMOTE_IMAGE_SHA),@if $(CONTAINER_ENGINE) image inspect "$(REMOTE_IMAGE_SHA)" >/dev/null 2>&1; then $(CONTAINER_ENGINE) push "$(REMOTE_IMAGE_SHA)"; fi)
 
 .PHONY: pull
-pull: ## Pull IMAGE
-	$(CONTAINER_ENGINE) pull "$(IMAGE)"
+pull: ## Pull REGISTRY/IMAGE_NAME:IMAGE_TAG and tag it as IMAGE_NAME:IMAGE_TAG
+	$(CONTAINER_ENGINE) pull "$(REMOTE_IMAGE)"
+	$(CONTAINER_ENGINE) tag "$(REMOTE_IMAGE)" "$(IMAGE)"
 
 #########################################
 ##@ Quality & Security
@@ -191,7 +197,7 @@ lint: ## Lint DOCKERFILE with hadolint (container)
 	$(CONTAINER_RUN) $(HADOLINT_IMAGE) hadolint "$(DOCKERFILE)"
 
 .PHONY: megalint
-megalint: ## Run MegaLinter (ci_light flavor) on the whole repo (slow)
+megalint: ## Run MegaLinter on the whole repo (slow)
 	@$(call log,MegaLinter on $(GIT_ROOT))
 	$(CONTAINER_ENGINE) run --rm $(TTY) --security-opt label=disable -e LOG_FILE=none -e REPORT_OUTPUT_FOLDER=none -v "$(GIT_ROOT):/tmp/lint" $(MEGALINTER_IMAGE)
 
@@ -205,7 +211,7 @@ test: ## Run container-structure-test with tests/test.yml
 .PHONY: trivy
 trivy: ## Scan IMAGE for vulnerabilities with trivy (container)
 	@$(call log,trivy image $(IMAGE))
-	$(call trivy_image,)
+	$(call with_image,$(TRIVY_IMAGE) image --input /scan/image.tar,$(TRIVY_IMAGE) image "$(IMAGE)")
 
 .PHONY: scan
 scan: trivy ## Alias for trivy
@@ -213,14 +219,13 @@ scan: trivy ## Alias for trivy
 .PHONY: sbom
 sbom: ## Write a CycloneDX SBOM of IMAGE to sbom.cdx.json
 	@$(call log,SBOM for $(IMAGE))
-	$(call trivy_image,--format cyclonedx --output /src/sbom.cdx.json)
+	$(call with_image,$(TRIVY_IMAGE) image --format cyclonedx --output /src/sbom.cdx.json --input /scan/image.tar,$(TRIVY_IMAGE) image --format cyclonedx --output /src/sbom.cdx.json "$(IMAGE)")
 	@$(call log,Wrote sbom.cdx.json)
 
 .PHONY: dive
 dive: ## Check layer efficiency with dive (CI mode)
-	@$(need_sock)
 	@$(call log,dive $(IMAGE))
-	$(CONTAINER_ENGINE) run --rm $(TTY) --security-opt label=disable -e CI=true -v "$(CONTAINER_SOCK):/var/run/docker.sock" $(DIVE_IMAGE) "$(IMAGE)"
+	$(call with_image,-e CI=true $(DIVE_IMAGE) docker-archive:///scan/image.tar,-e CI=true $(DIVE_IMAGE) "$(IMAGE)")
 
 .PHONY: history
 history: ## Show the layer history of IMAGE
@@ -228,7 +233,7 @@ history: ## Show the layer history of IMAGE
 
 .PHONY: size
 size: ## Show the size of every local tag of IMAGE_NAME
-	@$(CONTAINER_ENGINE) images --format '{{.Repository}}:{{.Tag}}  {{.Size}}' "$(REGISTRY)/$(IMAGE_NAME)"
+	@$(CONTAINER_ENGINE) images --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep -E '(^|/)$(IMAGE_NAME):' || echo "No local images for $(IMAGE_NAME)"
 
 #########################################
 ##@ Compose
@@ -253,9 +258,11 @@ ps: ## List the stack containers
 ##@ Maintenance
 #########################################
 .PHONY: clean
-clean: ## Remove the image tags built by this Makefile
-	@$(call confirm,Remove $(IMAGE)$(if $(IMAGE_SHA), and $(IMAGE_SHA))?)
-	-$(CONTAINER_ENGINE) rmi "$(IMAGE)" $(if $(IMAGE_SHA),"$(IMAGE_SHA)")
+clean: ## Remove the local and REGISTRY tags of the image
+	@$(call confirm,Remove $(strip $(IMAGE) $(IMAGE_SHA) $(REMOTE_IMAGE) $(REMOTE_IMAGE_SHA))?)
+	@for ref in $(IMAGE) $(IMAGE_SHA) $(REMOTE_IMAGE) $(REMOTE_IMAGE_SHA); do \
+		if $(CONTAINER_ENGINE) image inspect "$$ref" >/dev/null 2>&1; then $(CONTAINER_ENGINE) rmi "$$ref"; fi; \
+	done
 
 .PHONY: prune
 prune: ## Remove dangling images and stopped containers
@@ -279,7 +286,7 @@ req: ## Check local requirements
 	if [ -S "$(CONTAINER_SOCK)" ]; then \
 		printf '%bOK%b      socket %s\n' '$(GREEN)' '$(DEFAULT)' "$(CONTAINER_SOCK)"; \
 	else \
-		printf '%bmissing%b socket %s (needed by test and dive; podman: systemctl --user enable --now podman.socket)\n' '$(YELLOW)' '$(DEFAULT)' "$(CONTAINER_SOCK)"; \
+		printf '%bmissing%b socket %s (needed by test, and by trivy, sbom and dive with docker; podman: systemctl --user enable --now podman.socket)\n' '$(YELLOW)' '$(DEFAULT)' "$(CONTAINER_SOCK)"; \
 	fi; \
 	if $(CONTAINER_ENGINE) compose version >/dev/null 2>&1; then \
 		printf '%bfound%b   compose (optional)\n' '$(GREEN)' '$(DEFAULT)'; \
@@ -315,8 +322,8 @@ update-self: ## Update this Makefile to the latest release
 
 .PHONY: help
 help: ## Show this help
-	@printf 'xxMake docker %s  (IMAGE=%s, CONTAINER_ENGINE=%s)\n\nUsage: make %b<target>%b\n' \
-		'$(MAKE_VERSION)' '$(IMAGE)' '$(CONTAINER_ENGINE)' '$(YELLOW)' '$(DEFAULT)'
+	@printf 'xxMake docker %s  (IMAGE=%s, REGISTRY=%s, CONTAINER_ENGINE=%s)\n\nUsage: make %b<target>%b\n' \
+		'$(MAKE_VERSION)' '$(IMAGE)' '$(REGISTRY)' '$(CONTAINER_ENGINE)' '$(YELLOW)' '$(DEFAULT)'
 	@awk -v g='$(GREEN)' -v y='$(YELLOW)' -v d='$(DEFAULT)' \
 		'/^##@ / { printf "\n%s%s%s\n", g, substr($$0, 5), d; next } \
 		/^[a-zA-Z0-9_-]+:.*## / { name = $$0; sub(/:.*/, "", name); desc = $$0; sub(/^[^#]*## /, "", desc); printf "  %s%-12s%s %s\n", y, name, d, desc }' \
