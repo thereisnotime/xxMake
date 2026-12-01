@@ -1,28 +1,74 @@
-name: Lint Makefiles
+name: CI
 
 on:
   push:
-    paths:
-      - '**/Makefile'
   pull_request:
-    paths:
-      - '**/Makefile'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  lint-makefiles:
+  lint:
+    name: Lint Makefiles
     runs-on: ubuntu-latest
-
     steps:
-      - name: Check out the code
-        uses: actions/checkout@v3
+      - uses: actions/checkout@v7
 
-      - name: Find and lint Makefiles
+      - name: Parse every Makefile and render its help
         run: |
-          # Find all Makefiles in the repository
-          find . -name Makefile -type f -print0 | while IFS= read -r -d '' makefile; do
+          for makefile in terraform/Makefile docker/Makefile; do
+            echo "::group::$makefile"
             make -n -f "$makefile" > /dev/null
-            if [ $? -ne 0 ]; then
-              echo "Linting failed for $makefile"
-              exit 1
-            fi
+            make -f "$makefile" help
+            echo "::endgroup::"
           done
+
+      - name: Shellcheck test scripts
+        run: shellcheck tests/*.sh
+
+  terraform:
+    name: Terraform smoke (${{ matrix.tf_bin }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tf_bin: [terraform, tofu]
+    steps:
+      - uses: actions/checkout@v7
+
+      - if: matrix.tf_bin == 'terraform'
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - if: matrix.tf_bin == 'tofu'
+        uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: Smoke test
+        env:
+          TF_BIN: ${{ matrix.tf_bin }}
+        run: tests/terraform-smoke.sh
+
+  docker:
+    name: Docker smoke
+    runs-on: ubuntu-latest
+    env:
+      # The runner has podman too; the CI path exercises docker on purpose.
+      CONTAINER_ENGINE: docker
+      IMAGE_NAME: xxmake-ci
+    defaults:
+      run:
+        working-directory: tests/docker
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint, build and test the fixture image
+        run: make -f ../../docker/Makefile lint build test
+
+      - name: Image details
+        run: make -f ../../docker/Makefile history size

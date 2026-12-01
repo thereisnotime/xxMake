@@ -1,0 +1,16 @@
+schemaVersion: "2.0.0"
+
+fileContentTests:
+  - name: "hello file"
+    path: "/hello.txt"
+    expectedContents: ["hello from xxmake"]
+
+commandTests:
+  - name: "default command"
+    command: "cat"
+    args: ["/hello.txt"]
+    expectedOutput: ["hello from xxmake"]
+
+metadataTest:
+  user: "65534"
+  cmd: ["cat", "/hello.txt"]
