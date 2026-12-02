@@ -8,6 +8,18 @@ on:
 permissions:
   contents: read
 
+env:
+  SOPS_VERSION: v3.13.3
+  SOPS_SHA256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
+  AGE_VERSION: v1.4.0
+  AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+  TERRAGRUNT_VERSION: v1.2.3
+  TERRAGRUNT_SHA256: f55f5943f7a5976b1a3675bbbe540cf81bbba3e415c18e980203f0fd664dae6b
+  TERRAFORM_VERSION: 1.17.2
+  TOFU_VERSION: 1.13.11
+  JUST_VERSION: 1.59.0
+  PRE_COMMIT_VERSION: 4.7.0
+
 jobs:
   lint:
     name: Lint Makefiles
@@ -17,7 +29,7 @@ jobs:
 
       - name: Parse every Makefile and render its help
         run: |
-          for makefile in terraform/Makefile docker/Makefile; do
+          for makefile in */Makefile; do
             echo "::group::$makefile"
             make -n -f "$makefile" > /dev/null
             make -f "$makefile" help
@@ -27,6 +39,9 @@ jobs:
       - name: Shellcheck test scripts
         run: shellcheck tests/*.sh
 
+      - name: update-self against a fake release
+        run: tests/update-self.sh
+
   terraform:
     name: Terraform smoke (${{ matrix.tf_bin }})
     runs-on: ubuntu-latest
@@ -34,27 +49,22 @@ jobs:
       fail-fast: false
       matrix:
         tf_bin: [terraform, tofu]
-    env:
-      SOPS_VERSION: v3.13.3
-      SOPS_SHA256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
-      AGE_VERSION: v1.4.0
-      AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
     steps:
       - uses: actions/checkout@v7
 
       - if: matrix.tf_bin == 'terraform'
         uses: hashicorp/setup-terraform@v4
         with:
-          terraform_version: 1.17.2
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
           terraform_wrapper: false
 
       - if: matrix.tf_bin == 'tofu'
         uses: opentofu/setup-opentofu@v2
         with:
-          tofu_version: 1.13.11
+          tofu_version: ${{ env.TOFU_VERSION }}
           tofu_wrapper: false
 
-      - name: Install sops and age
+      - name: Install sops, age and terragrunt
         run: |
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o sops "https://github.com/getsops/sops/releases/download/${SOPS_VERSION}/sops-${SOPS_VERSION}.linux.amd64"
@@ -64,7 +74,10 @@ jobs:
           echo "${AGE_SHA256}  age.tar.gz" | sha256sum -c -
           tar -xzf age.tar.gz
           install -m 0755 age/age age/age-keygen "$HOME/.local/bin/"
-          rm -rf sops age age.tar.gz
+          curl -fsSL -o terragrunt "https://github.com/gruntwork-io/terragrunt/releases/download/${TERRAGRUNT_VERSION}/terragrunt_linux_amd64"
+          echo "${TERRAGRUNT_SHA256}  terragrunt" | sha256sum -c -
+          install -m 0755 terragrunt "$HOME/.local/bin/terragrunt"
+          rm -rf sops age age.tar.gz terragrunt
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Smoke test
@@ -73,21 +86,83 @@ jobs:
           SOPS_SMOKE: required
         run: tests/smoke-terraform.sh
 
+      - name: Unlock a stale lock (http backend)
+        env:
+          TF_BIN: ${{ matrix.tf_bin }}
+        run: tests/lock-terraform.sh
+
+      - name: Terragrunt single unit and run-all
+        env:
+          TG_TF_PATH: ${{ matrix.tf_bin }}
+        run: tests/smoke-terragrunt.sh
+
   docker:
     name: Docker smoke
     runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
     env:
       # The runner has podman too; the CI path exercises docker on purpose.
       CONTAINER_ENGINE: docker
       IMAGE_NAME: xxmake-ci
-    defaults:
-      run:
-        working-directory: tests/docker
     steps:
       - uses: actions/checkout@v7
 
-      - name: Lint, build and test the fixture image
-        run: make -f ../../docker/Makefile lint build test
+      - name: Lint, build, test, RUN_ARGS, trivy cache, registry and compose
+        env:
+          SMOKE_REGISTRY: localhost:5000/xx
+          SMOKE_COMPOSE: "1"
+          SMOKE_TRIVY: "1"
+        run: tests/smoke-docker.sh
 
-      - name: Image details
-        run: make -f ../../docker/Makefile history size
+      - uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Multi-platform build (amd64 + arm64, not pushed)
+        working-directory: tests/docker
+        run: make -f ../../docker/Makefile build-multi PLATFORMS=linux/amd64,linux/arm64
+
+  hooks:
+    name: Git hooks and pre-commit framework
+    runs-on: ubuntu-latest
+    env:
+      CONTAINER_ENGINE: docker
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Install pre-commit
+        run: pipx install "pre-commit==${PRE_COMMIT_VERSION}"
+
+      - name: hook-install, pre-commit and cache-clean
+        env:
+          PRE_COMMIT_FRAMEWORK: "1"
+        run: tests/hooks.sh
+
+  parity:
+    name: Parity with xxJust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: xxMake
+
+      - uses: actions/checkout@v7
+        with:
+          repository: thereisnotime/xxJust
+          path: xxJust
+
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: ${{ env.JUST_VERSION }}
+
+      - name: Compare targets and variables
+        run: xxMake/tests/parity.sh xxMake xxJust
