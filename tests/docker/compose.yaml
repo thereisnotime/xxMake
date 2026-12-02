@@ -1,0 +1,15 @@
+# Compose fixture for the xxMake docker smoke test: the image built by
+# `make build` (IMAGE_NAME/IMAGE_TAG come from the Makefile's environment),
+# kept alive with sleep and checked by a tiny healthcheck.
+name: xxmake-test-compose
+
+services:
+  app:
+    image: ${IMAGE_NAME:-xxmake-ci}:${IMAGE_TAG:-latest}
+    pull_policy: never
+    command: ["sleep", "300"]
+    healthcheck:
+      test: ["CMD", "cat", "/hello.txt"]
+      interval: 2s
+      timeout: 2s
+      retries: 5

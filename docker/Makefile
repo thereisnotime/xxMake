@@ -55,6 +55,15 @@ BUILD_ARGS ?=
 PLATFORMS ?= linux/amd64,linux/arm64
 COMPOSE_FILE ?= compose.yaml
 CONTAINER_NAME ?= $(IMAGE_NAME)
+# Extra flags for run, build-run and shell: ports, env, volumes.
+RUN_ARGS ?=
+# false = talk plain HTTP / skip TLS checks for push, pull and login. Podman
+# only (--tls-verify=false); docker trusts localhost and reads its own
+# insecure-registries setting.
+REGISTRY_TLS_VERIFY ?= true
+# Named volume for trivy's vulnerability DB, so it is downloaded once.
+# Empty = no cache. `make cache-clean` removes it.
+TRIVY_CACHE_VOLUME ?= xx-trivy-cache
 CONFIRM ?=
 
 # Tool images, bump them here.
@@ -98,6 +107,8 @@ confirm = if [ "$(CONFIRM)" != "yes" ]; then \
 need_sock = [ -S "$(CONTAINER_SOCK)" ] || $(call die,No socket at $(CONTAINER_SOCK). For rootless podman run: systemctl --user enable --now podman.socket)
 
 IS_PODMAN := $(filter podman,$(notdir $(CONTAINER_ENGINE)))
+TLS_FLAG := $(if $(IS_PODMAN),$(if $(filter false no 0,$(REGISTRY_TLS_VERIFY)),--tls-verify=false))
+TRIVY_CACHE := $(if $(TRIVY_CACHE_VOLUME),-v "$(TRIVY_CACHE_VOLUME):/root/.cache/trivy")
 TTY := $(if $(MAKE_TERMOUT),-t)
 IT := $(if $(MAKE_TERMOUT),-it,-i)
 CONTAINER_RUN = $(CONTAINER_ENGINE) run --rm $(TTY) --security-opt label=disable -v "$(CURDIR):/src" -w /src
@@ -157,16 +168,16 @@ all: lint build test scan ## lint, build, test and scan
 ##@ Run
 #########################################
 .PHONY: run
-run: ## Run IMAGE as CONTAINER_NAME (removed on exit)
-	$(CONTAINER_ENGINE) run --rm $(IT) --name "$(CONTAINER_NAME)" "$(IMAGE)"
+run: ## Run IMAGE as CONTAINER_NAME (removed on exit), with RUN_ARGS
+	$(CONTAINER_ENGINE) run --rm $(IT) --name "$(CONTAINER_NAME)" $(RUN_ARGS) "$(IMAGE)"
 
 .PHONY: build-run
-build-run: build ## Build, then run
-	$(CONTAINER_ENGINE) run --rm $(IT) --name "$(CONTAINER_NAME)" "$(IMAGE)"
+build-run: build ## Build, then run (with RUN_ARGS)
+	$(CONTAINER_ENGINE) run --rm $(IT) --name "$(CONTAINER_NAME)" $(RUN_ARGS) "$(IMAGE)"
 
 .PHONY: shell
-shell: ## Start a shell in a new container from IMAGE
-	$(CONTAINER_ENGINE) run --rm -it --entrypoint sh "$(IMAGE)"
+shell: ## Start a shell in a new container from IMAGE (with RUN_ARGS)
+	$(CONTAINER_ENGINE) run --rm -it --entrypoint sh $(RUN_ARGS) "$(IMAGE)"
 
 .PHONY: exec
 exec: ## Open a shell in the running CONTAINER_NAME
@@ -177,7 +188,7 @@ exec: ## Open a shell in the running CONTAINER_NAME
 #########################################
 .PHONY: login
 login: ## Log in to REGISTRY
-	$(CONTAINER_ENGINE) login $(firstword $(subst /, ,$(REGISTRY)))
+	$(CONTAINER_ENGINE) login $(TLS_FLAG) $(firstword $(subst /, ,$(REGISTRY)))
 
 .PHONY: tag
 tag: ## Tag the local image as REGISTRY/IMAGE_NAME:IMAGE_TAG and :GIT_SHA
@@ -186,12 +197,12 @@ tag: ## Tag the local image as REGISTRY/IMAGE_NAME:IMAGE_TAG and :GIT_SHA
 
 .PHONY: push
 push: tag ## Tag, then push REGISTRY/IMAGE_NAME:IMAGE_TAG and :GIT_SHA
-	$(CONTAINER_ENGINE) push "$(REMOTE_IMAGE)"
-	$(if $(REMOTE_IMAGE_SHA),@if $(CONTAINER_ENGINE) image inspect "$(REMOTE_IMAGE_SHA)" >/dev/null 2>&1; then $(CONTAINER_ENGINE) push "$(REMOTE_IMAGE_SHA)"; fi)
+	$(CONTAINER_ENGINE) push $(TLS_FLAG) "$(REMOTE_IMAGE)"
+	$(if $(REMOTE_IMAGE_SHA),@if $(CONTAINER_ENGINE) image inspect "$(REMOTE_IMAGE_SHA)" >/dev/null 2>&1; then $(CONTAINER_ENGINE) push $(TLS_FLAG) "$(REMOTE_IMAGE_SHA)"; fi)
 
 .PHONY: pull
 pull: ## Pull REGISTRY/IMAGE_NAME:IMAGE_TAG and tag it as IMAGE_NAME:IMAGE_TAG
-	$(CONTAINER_ENGINE) pull "$(REMOTE_IMAGE)"
+	$(CONTAINER_ENGINE) pull $(TLS_FLAG) "$(REMOTE_IMAGE)"
 	$(CONTAINER_ENGINE) tag "$(REMOTE_IMAGE)" "$(IMAGE)"
 
 #########################################
@@ -217,7 +228,7 @@ test: ## Run container-structure-test with tests/test.yml
 .PHONY: trivy
 trivy: ## Scan IMAGE for vulnerabilities with trivy (container)
 	@$(call log,trivy image $(IMAGE))
-	$(call with_image,$(TRIVY_IMAGE) image --input /scan/image.tar,$(TRIVY_IMAGE) image "$(IMAGE)")
+	$(call with_image,$(TRIVY_CACHE) $(TRIVY_IMAGE) image --input /scan/image.tar,$(TRIVY_CACHE) $(TRIVY_IMAGE) image "$(IMAGE)")
 
 .PHONY: scan
 scan: trivy ## Alias for trivy
@@ -225,7 +236,7 @@ scan: trivy ## Alias for trivy
 .PHONY: sbom
 sbom: ## Write a CycloneDX SBOM of IMAGE to sbom.cdx.json
 	@$(call log,SBOM for $(IMAGE))
-	$(call with_image,$(TRIVY_IMAGE) image --format cyclonedx --output /src/sbom.cdx.json --input /scan/image.tar,$(TRIVY_IMAGE) image --format cyclonedx --output /src/sbom.cdx.json "$(IMAGE)")
+	$(call with_image,$(TRIVY_CACHE) $(TRIVY_IMAGE) image --format cyclonedx --output /src/sbom.cdx.json --input /scan/image.tar,$(TRIVY_CACHE) $(TRIVY_IMAGE) image --format cyclonedx --output /src/sbom.cdx.json "$(IMAGE)")
 	@$(call log,Wrote sbom.cdx.json)
 
 .PHONY: dive
@@ -240,6 +251,9 @@ history: ## Show the layer history of IMAGE
 .PHONY: size
 size: ## Show the size of every local tag of IMAGE_NAME
 	@$(CONTAINER_ENGINE) images --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep -E '(^|/)$(IMAGE_NAME):' || echo "No local images for $(IMAGE_NAME)"
+
+.PHONY: pre-commit
+pre-commit: lint ## Fast local gate: lint (hadolint)
 
 #########################################
 ##@ Compose
@@ -275,6 +289,28 @@ prune: ## Remove dangling images and stopped containers
 	@$(call confirm,Remove ALL dangling images and stopped containers (not only this project)?)
 	$(CONTAINER_ENGINE) container prune -f
 	$(CONTAINER_ENGINE) image prune -f
+
+.PHONY: cache-clean
+cache-clean: ## Remove the trivy cache volume (TRIVY_CACHE_VOLUME)
+	@[ -n "$(TRIVY_CACHE_VOLUME)" ] || $(call die,TRIVY_CACHE_VOLUME is empty. There is no cache volume to remove.)
+	@if $(CONTAINER_ENGINE) volume inspect "$(TRIVY_CACHE_VOLUME)" >/dev/null 2>&1; then \
+		$(call confirm,Remove the trivy cache volume $(TRIVY_CACHE_VOLUME)?); \
+		$(CONTAINER_ENGINE) volume rm "$(TRIVY_CACHE_VOLUME)" >/dev/null; \
+		$(call log,Removed $(TRIVY_CACHE_VOLUME)); \
+	else \
+		echo "No volume named $(TRIVY_CACHE_VOLUME)."; \
+	fi
+
+.PHONY: hook-install
+hook-install: ## Install a git pre-commit hook that runs `make pre-commit` here
+	@git rev-parse --git-dir >/dev/null 2>&1 || $(call die,Not inside a git repository)
+	@hook="$$(git rev-parse --git-path hooks)/pre-commit"; \
+	if [ -e "$$hook" ] && [ "$(CONFIRM)" != "yes" ]; then $(call die,$$hook already exists. Re-run with CONFIRM=yes to overwrite it.); fi; \
+	mkdir -p "$$(dirname "$$hook")"; \
+	printf '%s\n' '#!/usr/bin/env bash' '# Installed by xxMake (make hook-install).' \
+		"exec make --no-print-directory -C '$(CURDIR)' -f '$(abspath $(firstword $(MAKEFILE_LIST)))' pre-commit" > "$$hook"; \
+	chmod +x "$$hook"; \
+	$(call log,Installed $$hook)
 
 .PHONY: version
 version: ## Show xxMake and container engine versions
@@ -347,5 +383,5 @@ help: ## Show this help
 		'$(MAKE_VERSION)' '$(IMAGE)' '$(REGISTRY)' '$(CONTAINER_ENGINE)' '$(YELLOW)' '$(DEFAULT)'
 	@awk -v g='$(GREEN)' -v y='$(YELLOW)' -v d='$(DEFAULT)' \
 		'/^##@ / { printf "\n%s%s%s\n", g, substr($$0, 5), d; next } \
-		/^[a-zA-Z0-9_-]+:.*## / { name = $$0; sub(/:.*/, "", name); desc = $$0; sub(/^[^#]*## /, "", desc); printf "  %s%-12s%s %s\n", y, name, d, desc }' \
+		/^[a-zA-Z0-9_-]+:.*## / { name = $$0; sub(/:.*/, "", name); desc = $$0; sub(/^[^#]*## /, "", desc); printf "  %s%-13s%s %s\n", y, name, d, desc }' \
 		'$(SELF)'
