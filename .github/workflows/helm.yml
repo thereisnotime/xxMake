@@ -1,0 +1,100 @@
+name: Helm
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint helm/Makefile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Parse the Makefile and render its help
+        run: |
+          make -n -f helm/Makefile > /dev/null
+          make -f helm/Makefile help
+
+      - name: Shellcheck the smoke test
+        run: shellcheck tests/helm/smoke.sh
+
+  smoke:
+    name: Helm smoke (Helm ${{ matrix.helm }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Latest Helm 3 and Helm 4.
+        helm: [3.22.1, 4.3.2]
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    env:
+      SOPS_VERSION: v3.13.3
+      SOPS_SHA256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
+      AGE_VERSION: v1.4.0
+      AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+      HELM_DIFF_VERSION: v3.15.15
+      KIND_VERSION: v0.33.0
+      KIND_CLUSTER: xxmake-test
+      # The runner has podman too; CI exercises docker on purpose.
+      CONTAINER_ENGINE: docker
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v${{ matrix.helm }}
+
+      - name: Install sops and age
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o sops "https://github.com/getsops/sops/releases/download/${SOPS_VERSION}/sops-${SOPS_VERSION}.linux.amd64"
+          echo "${SOPS_SHA256}  sops" | sha256sum -c -
+          install -m 0755 sops "$HOME/.local/bin/sops"
+          curl -fsSL -o age.tar.gz "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz"
+          echo "${AGE_SHA256}  age.tar.gz" | sha256sum -c -
+          tar -xzf age.tar.gz
+          install -m 0755 age/age age/age-keygen "$HOME/.local/bin/"
+          rm -rf sops age age.tar.gz
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install the helm-diff plugin
+        run: |
+          verify=()
+          case "$(helm version --template '{{.Version}}')" in v4*) verify=(--verify=false) ;; esac
+          helm plugin install https://github.com/databus23/helm-diff --version "$HELM_DIFF_VERSION" "${verify[@]}"
+          helm plugin list
+
+      - uses: helm/kind-action@v1.15.2
+        with:
+          version: ${{ env.KIND_VERSION }}
+          cluster_name: ${{ env.KIND_CLUSTER }}
+
+      - name: Cluster targets ignore the current context
+        # kind-action made kind-xxmake-test the current context. Without
+        # KUBE_CONTEXT every cluster target must still refuse to run.
+        working-directory: tests/helm/chart
+        run: |
+          kubectl config current-context
+          for t in diff dry-run install rollback uninstall status history values manifest test; do
+            if make -f ../../../helm/Makefile "$t" CONFIRM=yes < /dev/null; then
+              echo "::error::make $t ran without KUBE_CONTEXT"
+              exit 1
+            fi
+          done
+
+      - name: Smoke test
+        env:
+          KUBE_CONTEXT: kind-${{ env.KIND_CLUSTER }}
+          CHART_REGISTRY: localhost:5000/charts
+          HELM_REGISTRY_ARGS: --plain-http
+          SMOKE_REQUIRE: sops cluster diff push
+        run: tests/helm/smoke.sh

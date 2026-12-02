@@ -1,0 +1,6 @@
+apiVersion: v2
+name: xxmake-smoke
+description: Tiny chart used by the xxMake helm smoke test.
+type: application
+version: 0.1.0
+appVersion: "1.31"

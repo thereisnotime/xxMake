@@ -1,0 +1,35 @@
+# -- Number of nginx pods.
+replicaCount: 1
+
+image:
+  # -- nginx-unprivileged listens on 8080 and runs as a non-root user.
+  repository: docker.io/nginxinc/nginx-unprivileged
+  # -- Image tag.
+  tag: 1.31-alpine
+  # -- Pull policy.
+  pullPolicy: IfNotPresent
+
+# -- Plain setting, changed by the upgrade step of the smoke test.
+message: hello
+
+# -- Overridden by the SOPS-encrypted secrets.sops.yaml in the smoke test.
+secretMessage: not-set
+
+service:
+  # -- Service port.
+  port: 80
+
+testImage:
+  # -- Image used by the helm test pod.
+  repository: docker.io/library/busybox
+  # -- Test image tag.
+  tag: "1.38"
+
+# -- Container resources.
+resources:
+  requests:
+    cpu: 10m
+    memory: 16Mi
+  limits:
+    cpu: 100m
+    memory: 64Mi

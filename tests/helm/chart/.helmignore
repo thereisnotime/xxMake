@@ -1,0 +1,16 @@
+# Never package secrets, keys or the tooling around the chart.
+*.sops.yaml
+*.enc.yaml
+secrets*.yaml
+.sops.yaml
+*.age
+*.key
+keys.txt
+.env
+.env.*
+Makefile
+justfile
+dist/
+rendered/
+.git/
+*.log
