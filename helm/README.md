@@ -2,7 +2,7 @@
 
 A Makefile for Helm charts and releases. It lints and renders charts, validates the output with kubeconform, installs with a diff preview and a confirmation, refuses to touch a cluster unless you name the context, decrypts SOPS values files on the fly, and packages and pushes charts to an OCI registry.
 
-Works with Helm 3 (3.13 or newer) and Helm 4. Same targets, same variables and same behaviour as the justfile in [xxJust](https://github.com/thereisnotime/xxJust/tree/master/helm).
+Works with Helm 3 (3.8 or newer; `dry-run` needs 3.13) and Helm 4. Same targets, same variables and same behaviour as the justfile in [xxJust](https://github.com/thereisnotime/xxJust/tree/master/helm).
 
 ## Contents
 
@@ -29,7 +29,7 @@ make req      # checks helm, timeout, the container engine and optional tools
 
 `CHART` defaults to `.`. Point it at a chart directory (`CHART=charts/app`) or a remote chart (`CHART=oci://ghcr.io/org/charts/app`, `CHART=bitnami/nginx`). The release name comes from `name:` in `Chart.yaml`, or from the last part of `CHART` for remote charts; override it with `RELEASE=`.
 
-Needs GNU Make 4.x, bash, curl, coreutils `timeout`, helm, and podman or docker for kubeconform, trivy, checkov and helm-docs. The `diff` target and the preview in `install` need the [helm-diff](https://github.com/databus23/helm-diff) plugin.
+Needs GNU Make 4.x, bash, curl, coreutils `timeout` (or `gtimeout` on macOS), helm, and podman or docker for kubeconform, trivy, checkov and helm-docs. The `diff` target and the preview in `install` need the [helm-diff](https://github.com/databus23/helm-diff) plugin.
 
 ## Update
 
@@ -84,7 +84,7 @@ make install KUBE_CONTEXT=prod-eu NAMESPACE=shop
 
 Put `KUBE_CONTEXT` in a per-environment `.env` if you don't want to type it. `KUBECONFIG` is honoured as usual.
 
-Cluster calls run under `timeout HELM_CMD_TIMEOUT` (300s), so an unreachable API server can't hang make forever. Commands that wait for resources (`install`, `rollback`, `uninstall`, `test`) get `HELM_CMD_TIMEOUT` on top of `HELM_TIMEOUT`, so helm's own `--timeout`, and with it the automatic rollback of a failed install, always fires first.
+Cluster calls run under `timeout HELM_CMD_TIMEOUT` (300s), so an unreachable API server can't hang make forever. Commands that wait for resources (`install`, `rollback`, `uninstall`, `test`) get `HELM_CMD_TIMEOUT` on top of `HELM_TIMEOUT`, so helm's own `--timeout`, and with it the automatic rollback of a failed install, always fires first. When the outer timeout fires (exit code 124) you get an error saying so, instead of a silent stop.
 
 ## The release workflow
 
@@ -94,7 +94,7 @@ flowchart LR
     dry --> install([make install])
     install --> diff{"helm-diff<br/>preview"}
     diff --> ask{"you confirm<br/>(CONFIRM=yes skips)"}
-    ask -- yes --> up["upgrade --install<br/>--atomic / --rollback-on-failure<br/>--wait"]
+    ask -- yes --> up["upgrade --install<br/>--create-namespace --wait<br/>--atomic / --rollback-on-failure"]
     ask -- no --> stop["nothing changes"]
     up --> test([make test])
     up -. something wrong .-> rb(["make rollback [REV]"])
@@ -110,7 +110,7 @@ flowchart LR
     class diff,ask,up,stop neutral
 ```
 
-`install` is `helm upgrade --install`, so the same target installs and upgrades. It is atomic: `--atomic` on Helm 3, `--rollback-on-failure` on Helm 4 (picked automatically), plus `--wait`. With helm-diff installed you see what changes before the question; without it you get a warning and the question.
+`install` is `helm upgrade --install`, so the same target installs and upgrades. It is atomic: `--atomic` on Helm 3, `--rollback-on-failure` on Helm 4 (picked automatically), plus `--wait` and `--create-namespace`. With helm-diff installed you see what changes before the question; without it you get a warning and the question.
 
 ## Targets
 
@@ -156,7 +156,7 @@ Targets marked with ⚠ ask for confirmation. `CONFIRM=yes` skips the question. 
 | `lint` | `lint --strict` with the values files (SOPS ones decrypted) | `make lint` |
 | `template` | Renders to stdout, or into a directory with `OUT=` | `make template OUT=rendered` |
 | `version` | xxMake, helm and engine versions | `make version` |
-| `req` | Checks helm (>= 3.13), `timeout`, the engine, helm-diff and optional tools | `make req` |
+| `req` | Checks helm (>= 3.8), `timeout`/`gtimeout`, the engine, helm-diff and optional tools | `make req` |
 
 ### 🚀 Release
 
@@ -164,7 +164,7 @@ Targets marked with ⚠ ask for confirmation. `CONFIRM=yes` skips the question. 
 | --- | --- | --- |
 | `diff` ☸ | `diff upgrade --install` (helm-diff plugin; prints how to install it when missing) | `make diff KUBE_CONTEXT=dev` |
 | `dry-run` ☸ | `upgrade --install --dry-run=server`, changes nothing | `make dry-run KUBE_CONTEXT=dev` |
-| `install` ☸ ⚠ | Diff preview, question, then `upgrade --install` atomic with `--wait` | `make install KUBE_CONTEXT=dev` |
+| `install` ☸ ⚠ | Diff preview, question, then `upgrade --install --create-namespace`, atomic, with `--wait` | `make install KUBE_CONTEXT=dev` |
 | `rollback` ☸ ⚠ | `rollback` to a revision, or the previous one | `make rollback 3 KUBE_CONTEXT=dev` |
 | `uninstall` ☸ ⚠ | `uninstall --wait` | `make uninstall KUBE_CONTEXT=dev` |
 | `status` ☸ | `status` | `make status KUBE_CONTEXT=dev` |
@@ -224,12 +224,12 @@ Set them in the environment, in `.env` next to where you run make, or on the com
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `HELM_BIN` | `helm` | Helm 3.13+ or Helm 4 |
+| `HELM_BIN` | `helm` | Helm 3.8+ or Helm 4 (`dry-run` needs 3.13+) |
 | `CHART` | `.` | Chart directory, `repo/chart` or `oci://...` reference |
 | `RELEASE` | `name:` from `Chart.yaml`, else the last part of `CHART` | |
 | `NAMESPACE` | `default` | |
 | `KUBE_CONTEXT` | empty | Required by every cluster target. Never taken from your current context |
-| `VALUES_FILES` | empty | Extra values files, space-separated. `values.yaml` in the current directory always comes first when it exists |
+| `VALUES_FILES` | empty | Extra values files, space-separated, applied in order after `values.yaml` in the current directory (when it exists). Duplicates are dropped; an encrypted file listed here is decrypted in its place |
 | `HELM_TIMEOUT` | `5m` | Helm's own `--timeout` for install, rollback, uninstall and test |
 | `HELM_CMD_TIMEOUT` | `300s` | Outer `timeout` around every cluster call (added to `HELM_TIMEOUT` for the waiting ones). Whole seconds or `h`/`m`/`s` units |
 | `HELM_MORE_ARGS` | empty | Extra flags for template, kubeconform, diff, dry-run and install (`--set`, `--version`, ...) |
@@ -246,6 +246,7 @@ Set them in the environment, in `.env` next to where you run make, or on the com
 | `MAKE_RELEASE_URL` | `https://github.com/thereisnotime/xxMake/releases/latest/download` | Where the release channel downloads from |
 | `MAKE_REPOSITORY` | raw `helm/Makefile` on master | Where the master channel downloads from |
 | `NO_COLOR` | empty | Any value turns colors off. They are also off when stdout is not a terminal |
+| `TRIVY_CACHE_VOLUME` | `xx-trivy-cache` | Named volume mounted at `/root/.cache/trivy`, so trivy keeps its DB and checks between runs. Remove it with `podman volume rm xx-trivy-cache` |
 | `KUBECONFORM_IMAGE`, `TRIVY_IMAGE`, `CHECKOV_IMAGE`, `HELMDOCS_IMAGE` | pinned tags | Tool images, all in one block at the top of the file |
 
 ## Secrets with SOPS
@@ -265,7 +266,7 @@ KUBE_CONTEXT=kind-dev
 
 Use an absolute path or `~/...` for `SOPS_AGE_KEY_FILE`. Make does not expand `$HOME` in `.env`, so the Makefile expands a leading `~` itself.
 
-Values files named `*.sops.yaml`, `*.enc.yaml` or `secrets*.yaml` that carry sops metadata are picked up automatically, and so are encrypted files you list in `VALUES_FILES`. Before lint, template, kubeconform, diff, dry-run and install, each one is decrypted into a private temp dir (under `$XDG_RUNTIME_DIR` when set, mode 700) and passed as `-f`, after the plain values files so the secrets win. The dir is wiped when the command exits, also on errors and Ctrl+C.
+Values files named `*.sops.yaml`, `*.enc.yaml` or `secrets*.yaml` that carry sops metadata are picked up automatically, and so are encrypted files you list in `VALUES_FILES`. Before lint, template, kubeconform, diff, dry-run and install, each one is decrypted into a private temp dir (under `$XDG_RUNTIME_DIR` when set, mode 700) and passed as `-f`. Order: `values.yaml`, then `VALUES_FILES` with any encrypted file decrypted in its place, then the auto-detected encrypted files you did not list, so those win. The dir is wiped when the command exits, also on errors and Ctrl+C.
 
 ```bash
 make sops-encrypt secrets.sops.yaml   # uses the creation rules in .sops.yaml

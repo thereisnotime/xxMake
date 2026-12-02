@@ -76,6 +76,8 @@ KUBECONFORM_IMAGE ?= ghcr.io/yannh/kubeconform:v0.8.0
 TRIVY_IMAGE ?= docker.io/aquasec/trivy:0.77.0
 CHECKOV_IMAGE ?= docker.io/bridgecrew/checkov:3
 HELMDOCS_IMAGE ?= docker.io/jnorwood/helm-docs:v1.15.1
+# Named volume that keeps the trivy DB and check bundle between runs.
+TRIVY_CACHE_VOLUME ?= xx-trivy-cache
 
 #########################################
 # Internals
@@ -123,7 +125,13 @@ $(foreach g,$(filter $(MAKECMDGOALS),$(CLUSTER_TARGETS)),\
 ctx_check = [ -n '$(strip $(KUBE_CONTEXT))' ] || $(call die,$@ needs KUBE_CONTEXT. The current kubectl context is never used.)
 banner = printf '%bcontext=%s namespace=%s release=%s%b\n' '$(YELLOW)' '$(KUBE_CONTEXT)' '$(NAMESPACE)' '$(RELEASE)' '$(DEFAULT)' >&2
 KUBE_FLAGS = --kube-context '$(KUBE_CONTEXT)' --namespace '$(NAMESPACE)'
-HELM_K = timeout $(HELM_CMD_TIMEOUT) $(HELM_BIN)
+# coreutils timeout, or gtimeout from Homebrew coreutils on macOS. Exit code
+# 124 means it fired.
+timeout_bin := $(shell command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || echo timeout)
+ktimeout = ktimeout() { local rc=0; '$(timeout_bin)' "$$@" || rc=$$?; \
+		if [ "$$rc" -eq 124 ]; then printf '%bERROR:%b %s\n' '$(RED)' '$(DEFAULT)' "helm did not finish within $$1 and was stopped. Is the API server for $(KUBE_CONTEXT) reachable? Raise HELM_CMD_TIMEOUT if it is just slow." >&2; fi; \
+		return "$$rc"; }; ktimeout
+HELM_K = $(ktimeout) $(HELM_CMD_TIMEOUT) $(HELM_BIN)
 # Commands that wait (--wait/--timeout) get HELM_CMD_TIMEOUT on top of
 # HELM_TIMEOUT, so helm's own timeout (and its rollback) fires first.
 wait_prep = secs() { local d=$$1 t=0; \
@@ -135,12 +143,15 @@ wait_prep = secs() { local d=$$1 t=0; \
 		[ -z "$$d" ] && echo "$$t"; }; \
 	a=$$(secs '$(HELM_CMD_TIMEOUT)') && b=$$(secs '$(HELM_TIMEOUT)') || $(call die,Cannot parse HELM_CMD_TIMEOUT=$(HELM_CMD_TIMEOUT) or HELM_TIMEOUT=$(HELM_TIMEOUT) (use 300s / 5m / 1h30m)); \
 	kw="$$((a + b))s";
-HELM_KW = timeout "$$kw" $(HELM_BIN)
+HELM_KW = $(ktimeout) "$$kw" $(HELM_BIN)
 
-# Values files. values.yaml (when present) first, then VALUES_FILES, then the
-# decrypted SOPS files, so secrets win.
+# Values files, in this order: values.yaml (when present), VALUES_FILES, then
+# auto-detected SOPS files not listed there. Duplicates are dropped, and an
+# encrypted file is decrypted in its place. Each entry is tagged p: (plain)
+# or s: (sops) for the loop in values_prep.
 uniq = $(if $(1),$(firstword $(1)) $(call uniq,$(filter-out $(firstword $(1)),$(1))))
-PLAIN_VALUES := $(filter-out $(SOPS_VALUES_FILES),$(call uniq,$(wildcard values.yaml) $(VALUES_FILES)))
+ALL_VALUES := $(call uniq,$(wildcard values.yaml) $(VALUES_FILES) $(SOPS_VALUES_FILES))
+TAGGED_VALUES := $(foreach f,$(ALL_VALUES),$(if $(filter $(f),$(SOPS_VALUES_FILES)),s,p):'$(f)')
 
 # SOPS wrapper. $(values_prep) is a shell prefix that fills the bash array
 # `vals` with `-f <file>` pairs. When SOPS is in play it first decrypts
@@ -152,24 +163,28 @@ SOPS_STRICT := $(filter true yes 1,$(SOPS_DECRYPT))
 SOPS_ON := $(if $(SOPS_OFF),,$(strip $(SOPS_VALUES_FILES)))
 sops_fail = $(if $(SOPS_STRICT),$(call die,$(1)),$(call warn,$(1) Continuing without it (SOPS_DECRYPT=auto).))
 
-values_prep = vals=(); \
-	for f in $(foreach f,$(PLAIN_VALUES),'$(f)'); do vals+=(-f "$$f"); done; \
-	$(if $(SOPS_ON),$(sops_prep),$(if $(SOPS_STRICT),$(call die,SOPS_DECRYPT=true but no encrypted values files were found.);))
+values_prep = vals=(); sops_ok=""; \
+	$(if $(SOPS_ON),$(sops_prep),$(if $(SOPS_STRICT),$(call die,SOPS_DECRYPT=true but no encrypted values files were found.);)) \
+	n=0; \
+	for e in $(TAGGED_VALUES); do \
+		f=$${e:2}; \
+		case "$$e" in \
+		p:*) vals+=(-f "$$f") ;; \
+		s:*) \
+			[ -n "$$sops_ok" ] || continue; \
+			n=$$((n + 1)); out="$$sops_dir/$$n.yaml"; \
+			if sops decrypt --output-type yaml "$$f" > "$$out" 2> "$$sops_dir/err"; then \
+				vals+=(-f "$$out"); \
+			else \
+				$(call sops_fail,Could not decrypt $$f: $$(grep -m1 . "$$sops_dir/err" || true)); \
+			fi ;; \
+		esac; \
+	done;
 sops_prep = if command -v sops >/dev/null 2>&1; then \
 		if [ -n "$${XDG_RUNTIME_DIR:-}" ]; then sops_dir=$$(mktemp -d -p "$$XDG_RUNTIME_DIR" xxmake-sops.XXXXXXXX); else sops_dir=$$(mktemp -d -t xxmake-sops.XXXXXXXX); fi; \
 		chmod 700 "$$sops_dir"; \
 		trap 'rm -rf "$$sops_dir"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; \
-		n=0; \
-		for f in $(foreach f,$(SOPS_ON),'$(f)'); do \
-			n=$$((n + 1)); \
-			out="$$sops_dir/$$n.yaml"; \
-			if sops decrypt --output-type yaml "$$f" > "$$out" 2> "$$sops_dir/err"; then \
-				vals+=(-f "$$out"); \
-			else \
-				rm -f "$$out"; \
-				$(call sops_fail,Could not decrypt $$f: $$(grep -m1 . "$$sops_dir/err" || true)); \
-			fi; \
-		done; \
+		sops_ok=1; \
 	else \
 		$(call sops_fail,sops is not installed but SOPS files were found.); \
 	fi;
@@ -237,7 +252,7 @@ version: ## Show xxMake, helm and container engine versions
 
 .PHONY: req
 req: ## Check local requirements
-	@missing=0; min=3.13.0; \
+	@missing=0; min=3.8.0; \
 	if command -v $(HELM_BIN) >/dev/null 2>&1; then \
 		ver=$$($(HELM_BIN) version --template '{{.Version}}' 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1); \
 		if [ "$$(printf '%s\n%s\n' "$$min" "$$ver" | sort -V | head -n1)" = "$$min" ]; then \
@@ -248,10 +263,10 @@ req: ## Check local requirements
 	else \
 		printf '%bMISSING%b %s\n' '$(RED)' '$(DEFAULT)' "$(HELM_BIN)"; missing=1; \
 	fi; \
-	if command -v timeout >/dev/null 2>&1; then \
-		printf '%bOK%b      timeout (coreutils)\n' '$(GREEN)' '$(DEFAULT)'; \
+	if command -v '$(timeout_bin)' >/dev/null 2>&1; then \
+		printf '%bOK%b      %s (coreutils)\n' '$(GREEN)' '$(DEFAULT)' '$(notdir $(timeout_bin))'; \
 	else \
-		printf '%bMISSING%b timeout (coreutils, needed by the cluster targets)\n' '$(RED)' '$(DEFAULT)'; missing=1; \
+		printf '%bMISSING%b timeout or gtimeout (coreutils, needed by the cluster targets)\n' '$(RED)' '$(DEFAULT)'; missing=1; \
 	fi; \
 	if command -v $(CONTAINER_ENGINE) >/dev/null 2>&1; then \
 		printf '%bOK%b      %s\n' '$(GREEN)' '$(DEFAULT)' "$(CONTAINER_ENGINE)"; \
@@ -311,8 +326,8 @@ install: ## Install or upgrade the release (diff first, then asks; atomic, waits
 		$(call warn,helm-diff is not installed so there is no preview. $(HELM_BIN) plugin install https://github.com/databus23/helm-diff); \
 	fi; \
 	$(call confirm,Install/upgrade release $(RELEASE) in context $(KUBE_CONTEXT)$(comma) namespace $(NAMESPACE)?); \
-	$(call log,$(HELM_BIN) upgrade --install $(RELEASE) $(CHART) $(ATOMIC) --wait); \
-	$(HELM_KW) upgrade '$(RELEASE)' '$(CHART)' --install $(ATOMIC) --wait --timeout '$(HELM_TIMEOUT)' $(KUBE_FLAGS) "$${vals[@]}" $(HELM_MORE_ARGS)
+	$(call log,$(HELM_BIN) upgrade --install $(RELEASE) $(CHART) --create-namespace $(ATOMIC) --wait); \
+	$(HELM_KW) upgrade '$(RELEASE)' '$(CHART)' --install --create-namespace $(ATOMIC) --wait --timeout '$(HELM_TIMEOUT)' $(KUBE_FLAGS) "$${vals[@]}" $(HELM_MORE_ARGS)
 
 .PHONY: rollback
 rollback: ## Roll back to a revision (default: the previous one): make rollback [REV]
@@ -334,13 +349,13 @@ uninstall: ## Uninstall the release
 status: ## Show the release status
 	@$(ctx_check)
 	@$(banner)
-	$(HELM_K) status '$(RELEASE)' $(KUBE_FLAGS)
+	@$(HELM_K) status '$(RELEASE)' $(KUBE_FLAGS)
 
 .PHONY: history
 history: ## Show the release history
 	@$(ctx_check)
 	@$(banner)
-	$(HELM_K) history '$(RELEASE)' $(KUBE_FLAGS)
+	@$(HELM_K) history '$(RELEASE)' $(KUBE_FLAGS)
 
 .PHONY: values
 values: ## Show the values of the deployed release (helm get values)
@@ -437,7 +452,7 @@ kubeconform: ## Validate the rendered manifests with kubeconform (container)
 trivy: ## Scan the chart for misconfigurations with trivy config (container)
 	@$(need_local_chart)
 	@$(call log,trivy config $(CHART))
-	$(CHART_RUN) $(TRIVY_IMAGE) config /src
+	$(CHART_RUN) -v '$(TRIVY_CACHE_VOLUME):/root/.cache/trivy' $(TRIVY_IMAGE) config /src
 
 .PHONY: checkov
 checkov: ## Scan the chart with checkov --framework helm (container)
