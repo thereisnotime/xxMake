@@ -67,6 +67,14 @@ must_fail "push without CHART_REGISTRY" push CHART_REGISTRY=
 for t in diff dry-run install rollback uninstall status history values manifest test; do
   must_fail "$t refuses to run without KUBE_CONTEXT" "$t" KUBE_CONTEXT=
 done
+# A hung API server: HELM_CMD_TIMEOUT stops helm and says why.
+printf '#!/bin/sh\nsleep 30\n' > "$keys/slowhelm"
+chmod +x "$keys/slowhelm"
+if make --no-print-directory status KUBE_CONTEXT=unused HELM_BIN="$keys/slowhelm" HELM_CMD_TIMEOUT=1s > slow.log 2>&1; then
+  fail "status did not time out"
+fi
+grep -q 'did not finish within 1s' slow.log || fail "no timeout message: $(cat slow.log)"
+rm -f slow.log
 
 # --- update-self -------------------------------------------------------------
 mkdir -p upd/release upd/project
@@ -152,6 +160,14 @@ EOF
   step template > rendered.yaml 2> template.err
   grep -q 'SECRET_MESSAGE: "from-sops-values"' rendered.yaml || fail "template did not use the decrypted values"
   grep -q 'decrypted secrets in plain text' template.err || fail "template did not warn about decrypted output"
+  # Order: an encrypted file listed in VALUES_FILES is decrypted in its place;
+  # auto-detected ones that are not listed come last.
+  printf 'secretMessage: plain-override\n' > override.yaml
+  step template VALUES_FILES="secrets.sops.yaml override.yaml" > rendered.yaml 2>/dev/null
+  grep -q 'SECRET_MESSAGE: "plain-override"' rendered.yaml || fail "listed SOPS file was not decrypted in its place"
+  step template VALUES_FILES=override.yaml > rendered.yaml 2>/dev/null
+  grep -q 'SECRET_MESSAGE: "from-sops-values"' rendered.yaml || fail "auto-detected SOPS file did not come last"
+  rm -f override.yaml
   step lint
   step kubeconform
   after=$(find "$tmpbase" -maxdepth 1 -name 'xxmake-sops.*' 2>/dev/null | wc -l)
