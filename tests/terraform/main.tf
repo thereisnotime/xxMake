@@ -37,3 +37,8 @@ output "secret" {
   value     = var.secret
   sensitive = true
 }
+
+# Uses the secret, so plan-md has a resource whose value must never show up.
+resource "terraform_data" "secret" {
+  input = var.secret
+}

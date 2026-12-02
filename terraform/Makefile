@@ -44,6 +44,11 @@ TF_AUTO_APPROVE ?= false
 TF_LOCK_PLATFORMS ?= linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64
 CONFIRM ?=
 CLEAN_LOCK ?=
+# plan-md writes here; empty = stdout.
+PLAN_MD ?=
+# Named volume for trivy's vulnerability DB, so it is downloaded once.
+# Empty = no cache. `make cache-clean` removes it.
+TRIVY_CACHE_VOLUME ?= xx-trivy-cache
 
 # SOPS. The key settings (SOPS_AGE_KEY_FILE, SOPS_AGE_KEY, SOPS_KMS_ARN,
 # SOPS_PGP_FP, cloud credentials, ...) go in .env and are exported as is.
@@ -100,9 +105,23 @@ confirm = if [ "$(CONFIRM)" != "yes" ]; then \
 AUTO_APPROVE := $(if $(filter true yes 1,$(TF_AUTO_APPROVE)),-auto-approve)
 TTY := $(if $(MAKE_TERMOUT),-t)
 CONTAINER_RUN = $(CONTAINER_ENGINE) run --rm $(TTY) --security-opt label=disable -v "$(CURDIR):/src" -w /src
+TRIVY_CACHE := $(if $(TRIVY_CACHE_VOLUME),-v "$(TRIVY_CACHE_VOLUME):/root/.cache/trivy")
+
+# Terragrunt. With TF_BIN=terragrunt every command goes through
+# `terragrunt run -- <cmd>` (terragrunt >= 0.80; older releases forward the
+# command directly) and run-all uses `run --all`. The plan file path is made
+# absolute, because a unit with `terraform { source = ... }` runs the binary
+# inside .terragrunt-cache.
+IS_TG := $(filter terragrunt,$(notdir $(TF_BIN)))
+ifneq ($(IS_TG),)
+TGRUNT_VERSION := $(shell $(TF_BIN) --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+TGRUNT_LEGACY := $(if $(TGRUNT_VERSION),$(shell [ "$$(printf '%s\n%s\n' 0.80.0 '$(TGRUNT_VERSION)' | sort -V | head -n1)" = 0.80.0 ] || echo yes))
+endif
+TF := $(if $(IS_TG),$(if $(TGRUNT_LEGACY),$(TF_BIN),$(TF_BIN) run --),$(TF_BIN))
+PLAN_OUT := $(if $(IS_TG),$(abspath $(TF_PLAN_FILE)),$(TF_PLAN_FILE))
 GIT_ROOT = $(shell git rev-parse --show-toplevel 2>/dev/null || pwd)
 
-# SOPS wrapper. $(call tf,<args>) runs `$(TF_BIN) <args>`. When SOPS is in
+# SOPS wrapper. $(call tf,<args>) runs `$(TF) <args>`. When SOPS is in
 # play it first decrypts SOPS_VAR_FILES into a private temp dir (wiped on
 # exit, also on failure or Ctrl+C) and adds them as -var-file, and runs the
 # exports the variables of SOPS_DOTENV when that file exists. The dotenv is
@@ -117,8 +136,8 @@ SOPS_DOTENV_ON := $(if $(SOPS_OFF),,$(wildcard $(SOPS_DOTENV)))
 SOPS_ON := $(strip $(SOPS_FILES_ON) $(SOPS_DOTENV_ON))
 sops_fail = $(if $(SOPS_STRICT),$(call die,$(1)),$(call warn,$(1) Continuing without it (SOPS_DECRYPT=auto).))
 
-tf = $(if $(SOPS_ON),$(call tf_sops,$(1)),$(if $(SOPS_STRICT),$(call die,SOPS_DECRYPT=true but no encrypted files were found.),$(TF_BIN) $(1)))
-tf_sops = cmd=($(TF_BIN) $(1)); \
+tf = $(if $(SOPS_ON),$(call tf_sops,$(1)),$(if $(SOPS_STRICT),$(call die,SOPS_DECRYPT=true but no encrypted files were found.),$(TF) $(1)))
+tf_sops = cmd=($(TF) $(1)); \
 	if command -v sops >/dev/null 2>&1; then \
 		if [ -n "$${XDG_RUNTIME_DIR:-}" ]; then sops_dir=$$(mktemp -d -p "$$XDG_RUNTIME_DIR" xxmake-sops.XXXXXXXX); else sops_dir=$$(mktemp -d -t xxmake-sops.XXXXXXXX); fi; \
 		chmod 700 "$$sops_dir"; \
@@ -156,10 +175,10 @@ fmt_run = files=(); skipped=(); \
 		if [[ "$$f" == *.tfvars ]] && $(call is_sops,"$$f"); then skipped+=("$$f"); else files+=("$$f"); fi; \
 	done < <(find . \( -name .terraform -o -name .git \) -prune -o -type f \( -name '*.tf' -o -name '*.tfvars' -o -name '*.tftest.hcl' \) -print0); \
 	if [ $${\#skipped[@]} -eq 0 ]; then \
-		$(TF_BIN) fmt $(1) -recursive; \
+		$(TF) fmt $(1) -recursive; \
 	else \
 		echo "Skipping encrypted: $${skipped[*]}"; \
-		$(TF_BIN) fmt $(1) "$${files[@]}"; \
+		$(TF) fmt $(1) "$${files[@]}"; \
 	fi
 
 # The encrypted dotenv file needs its type spelled out; tfvars decrypt as binary/json.
@@ -167,9 +186,25 @@ sops_type_fn = sops_type() { \
 	case "$$1" in "$(SOPS_DOTENV)"|*.env.sops) echo "--input-type dotenv --output-type dotenv" ;; esac; }
 plan_warning = $(if $(SOPS_ON),$(call warn,$(TF_PLAN_FILE) holds the decrypted secrets in plain text. Never commit it. make apply and make clean delete it.))
 
+# plan-md: resource changes from `show -json` (addresses and actions only,
+# never values) as a Markdown summary and table.
+PLAN_MD_JQ = [.resource_changes[]? | .change.actions as $$a \
+	| select($$a != ["no-op"] and $$a != ["read"]) \
+	| {address, action: (if $$a == ["create"] then "create" elif $$a == ["update"] then "update" \
+		elif $$a == ["delete"] then "delete" \
+		elif ($$a | index("create")) != null and ($$a | index("delete")) != null then "replace" \
+		else ($$a | join("/")) end)}] as $$rc \
+	| ($$rc | map(select(.action == "create")) | length) as $$c \
+	| ($$rc | map(select(.action == "update")) | length) as $$u \
+	| ($$rc | map(select(.action == "replace")) | length) as $$r \
+	| ($$rc | map(select(.action == "delete")) | length) as $$d \
+	| "**\($$bin) plan:** \($$c) to create, \($$u) to update, \($$r) to replace, \($$d) to delete", "", \
+	(if ($$rc | length) == 0 then "No resource changes." else \
+		("| Action | Address |", "| --- | --- |", ($$rc[] | "| \(.action) | `\(.address | gsub("\\|"; "\\|"))` |")) end)
+
 # Positional arguments: `make taint aws_instance.web`. Only for the targets
 # below, so a typo anywhere else still fails. ARGS="..." works as well.
-ARG_TARGETS := taint untaint taintm untaintm tplan tapply rmstate mvstate statepush import state-show ws-select ws-new unlock sops-edit sops-encrypt sops-decrypt
+ARG_TARGETS := taint untaint taintm untaintm tplan tapply rmstate mvstate statepush import state-show ws-select ws-new unlock sops-edit sops-encrypt sops-decrypt run-all
 ifneq ($(filter $(firstword $(MAKECMDGOALS)),$(ARG_TARGETS)),)
   ARGS := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
   ifneq ($(strip $(ARGS)),)
@@ -195,6 +230,7 @@ USAGE_ws-new := NAME
 USAGE_sops-edit := FILE
 USAGE_sops-encrypt := FILE
 USAGE_sops-decrypt := FILE
+USAGE_run-all := CMD...
 ARG_COUNT_mvstate := 2
 ARG_COUNT_import := 2
 $(foreach g,$(filter $(MAKECMDGOALS),$(filter-out unlock,$(ARG_TARGETS))),\
@@ -205,33 +241,44 @@ $(foreach g,$(filter $(MAKECMDGOALS),$(filter-out unlock,$(ARG_TARGETS))),\
 # module.x["a"] or aws_instance.web[0] survive.
 QARGS = $(foreach a,$(ARGS),'$(a)')
 
+# `make run-all plan`: the words after run-all are terragrunt commands, and
+# most of them (plan, apply, init, output...) are targets here as well. When
+# run-all is the goal, only run-all is defined, so those words stay no-ops
+# instead of running the local target (and its prerequisites).
+RUN_ALL_MODE := $(filter run-all,$(firstword $(MAKECMDGOALS)))
+RUNALL_CMD := $(firstword $(ARGS))
+RUNALL_FLAGS := $(if $(filter apply destroy,$(RUNALL_CMD)),$(if $(AUTO_APPROVE),$(if $(TGRUNT_LEGACY),--terragrunt-non-interactive,--non-interactive),$(if $(TGRUNT_LEGACY),--terragrunt-no-auto-approve,--no-auto-approve)))
+RUNALL = $(if $(TGRUNT_LEGACY),$(TF_BIN) run-all $(QARGS) $(RUNALL_FLAGS),$(TF_BIN) run --all $(RUNALL_FLAGS) -- $(QARGS))
+
+ifeq ($(RUN_ALL_MODE),)
+
 #########################################
 ##@ Core
 #########################################
 .PHONY: init
 init: ## Initialize the working directory
 	@$(call log,$(TF_BIN) init)
-	$(TF_BIN) init
+	$(TF) init
 
 .PHONY: upgrade
 upgrade: ## Init and upgrade providers and modules (init -upgrade)
 	@$(call log,$(TF_BIN) init -upgrade)
-	$(TF_BIN) init -upgrade
+	$(TF) init -upgrade
 
 .PHONY: migrate
 migrate: ## Init and migrate state to a new backend (init -migrate-state)
 	@$(call log,$(TF_BIN) init -migrate-state)
-	$(TF_BIN) init -migrate-state
+	$(TF) init -migrate-state
 
 .PHONY: reconfigure
 reconfigure: ## Init and ignore the saved backend config (init -reconfigure)
 	@$(call log,$(TF_BIN) init -reconfigure)
-	$(TF_BIN) init -reconfigure
+	$(TF) init -reconfigure
 
 .PHONY: validate
 validate: ## Validate the configuration
 	@$(call log,$(TF_BIN) validate)
-	$(TF_BIN) validate
+	$(TF) validate
 
 .PHONY: fmt
 fmt: ## Format all .tf files recursively
@@ -251,23 +298,36 @@ test: ## Run the native test framework (*.tftest.hcl)
 .PHONY: version
 version: ## Show xxMake, TF_BIN and container engine versions
 	@echo "xxMake terraform $(MAKE_VERSION)"
-	@$(TF_BIN) version
+	@$(TF) version
 	@$(CONTAINER_ENGINE) --version 2>/dev/null || echo "$(CONTAINER_ENGINE): not found"
 
 .PHONY: req
 req: ## Check local requirements
 	@missing=0; \
-	if command -v $(TF_BIN) >/dev/null 2>&1; then \
-		out=$$($(TF_BIN) version | head -n1); \
+	bin='$(TF_BIN)'; \
+	if [ -n "$(IS_TG)" ]; then \
+		if command -v "$$bin" >/dev/null 2>&1; then \
+			if [ -n "$(TGRUNT_LEGACY)" ]; then \
+				printf '%bOK%b      %s %s (legacy CLI, < 0.80: commands are passed directly)\n' '$(YELLOW)' '$(DEFAULT)' "$$bin" "$(TGRUNT_VERSION)"; \
+			else \
+				printf '%bOK%b      %s %s (terragrunt run --)\n' '$(GREEN)' '$(DEFAULT)' "$$bin" "$(TGRUNT_VERSION)"; \
+			fi; \
+		else \
+			printf '%bMISSING%b %s\n' '$(RED)' '$(DEFAULT)' "$$bin"; missing=1; \
+		fi; \
+		bin=$${TG_TF_PATH:-$$(command -v tofu >/dev/null 2>&1 && echo tofu || echo terraform)}; \
+	fi; \
+	if command -v "$$bin" >/dev/null 2>&1; then \
+		out=$$("$$bin" version | head -n1); \
 		ver=$$(echo "$$out" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1); \
 		case "$$out" in *OpenTofu*) min=1.6.0 ;; *) min=1.5.0 ;; esac; \
 		if [ "$$(printf '%s\n%s\n' "$$min" "$$ver" | sort -V | head -n1)" = "$$min" ]; then \
-			printf '%bOK%b      %s %s (>= %s)\n' '$(GREEN)' '$(DEFAULT)' "$(TF_BIN)" "$$ver" "$$min"; \
+			printf '%bOK%b      %s %s (>= %s)\n' '$(GREEN)' '$(DEFAULT)' "$$bin" "$$ver" "$$min"; \
 		else \
-			printf '%bTOO OLD%b %s %s (need >= %s)\n' '$(RED)' '$(DEFAULT)' "$(TF_BIN)" "$$ver" "$$min"; missing=1; \
+			printf '%bTOO OLD%b %s %s (need >= %s)\n' '$(RED)' '$(DEFAULT)' "$$bin" "$$ver" "$$min"; missing=1; \
 		fi; \
 	else \
-		printf '%bMISSING%b %s\n' '$(RED)' '$(DEFAULT)' "$(TF_BIN)"; missing=1; \
+		printf '%bMISSING%b %s\n' '$(RED)' '$(DEFAULT)' "$$bin"; missing=1; \
 	fi; \
 	if command -v $(CONTAINER_ENGINE) >/dev/null 2>&1; then \
 		printf '%bOK%b      %s\n' '$(GREEN)' '$(DEFAULT)' "$(CONTAINER_ENGINE)"; \
@@ -281,7 +341,7 @@ req: ## Check local requirements
 			printf '%bMISSING%b sops (required: SOPS_DECRYPT=$(SOPS_DECRYPT))\n' '$(RED)' '$(DEFAULT)'; missing=1; \
 		fi; \
 	fi; \
-	for tool in fzf dot tfk8s sops age aws gcloud az; do \
+	for tool in terragrunt jq git fzf dot tfk8s sops age aws gcloud az; do \
 		if command -v $$tool >/dev/null 2>&1; then \
 			printf '%bfound%b   %s (optional)\n' '$(GREEN)' '$(DEFAULT)' "$$tool"; \
 		else \
@@ -296,7 +356,7 @@ req: ## Check local requirements
 .PHONY: plan
 plan: init fmt ## Plan and save it to TF_PLAN_FILE
 	@$(call log,$(TF_BIN) plan -out=$(TF_PLAN_FILE))
-	@$(call tf,plan -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) -out=$(TF_PLAN_FILE))
+	@$(call tf,plan -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) -out=$(PLAN_OUT))
 	@$(plan_warning)
 	@printf '\n%bSaved plan to %s. Review it, then run `make apply`.%b\n' '$(YELLOW)' "$(TF_PLAN_FILE)" '$(DEFAULT)'
 
@@ -304,7 +364,7 @@ plan: init fmt ## Plan and save it to TF_PLAN_FILE
 apply: init ## Apply the saved plan if there is one, else apply interactively
 	@if [ -f "$(TF_PLAN_FILE)" ]; then \
 		$(call log,Applying saved plan $(TF_PLAN_FILE)); \
-		$(TF_BIN) apply -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) "$(TF_PLAN_FILE)"; \
+		$(TF) apply -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) "$(PLAN_OUT)"; \
 		rm -f "$(TF_PLAN_FILE)"; \
 	else \
 		$(call log,No saved plan; running an interactive $(TF_BIN) apply); \
@@ -314,7 +374,7 @@ apply: init ## Apply the saved plan if there is one, else apply interactively
 .PHONY: tplan
 tplan: init ## Targeted plan into TF_PLAN_FILE: make tplan ADDR...
 	@$(call warn,-target also pulls in everything the targets depend on. Use it for exceptions only.)
-	@$(call tf,plan -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(foreach a,$(ARGS),-target='$(a)') -out=$(TF_PLAN_FILE))
+	@$(call tf,plan -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) $(foreach a,$(ARGS),-target='$(a)') -out=$(PLAN_OUT))
 	@$(plan_warning)
 	@printf '\n%bSaved targeted plan to %s. Review it, then run `make apply`.%b\n' '$(YELLOW)' "$(TF_PLAN_FILE)" '$(DEFAULT)'
 
@@ -326,7 +386,7 @@ tapply: init ## Interactive targeted apply: make tapply ADDR...
 .PHONY: plan-destroy
 plan-destroy: init ## Plan a destroy into TF_PLAN_FILE (then `make apply`)
 	@$(call log,$(TF_BIN) plan -destroy -out=$(TF_PLAN_FILE))
-	@$(call tf,plan -destroy -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) -out=$(TF_PLAN_FILE))
+	@$(call tf,plan -destroy -parallelism=$(TF_PARALLELISM) $(TF_MORE_ARGS) -out=$(PLAN_OUT))
 	@$(plan_warning)
 	@printf '\n%bSaved destroy plan to %s. Review it, then run `make apply`.%b\n' '$(YELLOW)' "$(TF_PLAN_FILE)" '$(DEFAULT)'
 
@@ -342,50 +402,62 @@ refresh: init ## Sync state with real infrastructure (apply -refresh-only)
 
 .PHONY: all
 all: init fmt validate plan ## init, fmt, validate and plan (never applies)
+endif
+
+.PHONY: run-all
+run-all: ## Terragrunt: run a command in every unit below here: make run-all CMD...
+	@[ -n "$(IS_TG)" ] || $(call die,run-all needs TF_BIN=terragrunt)
+	@case '$(RUNALL_CMD)' in apply|destroy) \
+		[ "$(CONFIRM)" = yes ] || $(call die,run-all $(RUNALL_CMD) changes every unit below $(CURDIR). Re-run with CONFIRM=yes.) ;; \
+	esac
+	@$(call log,$(strip $(RUNALL)))
+	@$(RUNALL)
+
+ifeq ($(RUN_ALL_MODE),)
 
 #########################################
 ##@ State
 #########################################
 .PHONY: state
 state: ## List resources in the state
-	$(TF_BIN) state list
+	$(TF) state list
 
 .PHONY: state-show
 state-show: ## Show one resource: make state-show ADDR
-	@for addr in $(QARGS); do $(TF_BIN) state show "$$addr"; done
+	@for addr in $(QARGS); do $(TF) state show "$$addr"; done
 
 .PHONY: statepull
 statepull: ## Print the current state, also when it is remote
-	@$(TF_BIN) state pull
+	@$(TF) state pull
 
 .PHONY: statepush
 statepush: ## Push a local state file to the backend: make statepush FILE
-	@$(call confirm,Overwrite the state of workspace '$$($(TF_BIN) workspace show)' with $(ARGS)?)
-	$(TF_BIN) state push $(QARGS)
+	@$(call confirm,Overwrite the state of workspace '$$($(TF) workspace show)' with $(ARGS)?)
+	$(TF) state push $(QARGS)
 
 .PHONY: statebackup
 statebackup: ## Save the state to state-backups/<workspace>_<timestamp>.tfstate
 	@mkdir -p state-backups; \
-	file="state-backups/$$($(TF_BIN) workspace show)_$$(date '+%Y%m%d%H%M%S').tfstate"; \
-	$(TF_BIN) state pull > "$$file"; \
+	file="state-backups/$$($(TF) workspace show)_$$(date '+%Y%m%d%H%M%S').tfstate"; \
+	$(TF) state pull > "$$file"; \
 	$(call log,State saved to $$file)
 
 .PHONY: rmstate
 rmstate: ## Remove resources from the state (not from the cloud): make rmstate ADDR...
 	@$(call confirm,Remove $(ARGS) from the state?)
-	$(TF_BIN) state rm $(QARGS)
+	$(TF) state rm $(QARGS)
 
 .PHONY: rmstateall
 rmstateall: ## Remove every resource from the state (not from the cloud)
-	@$(call confirm,Remove ALL resources from the state of workspace '$$($(TF_BIN) workspace show)'?)
-	@addrs=$$($(TF_BIN) state list); \
+	@$(call confirm,Remove ALL resources from the state of workspace '$$($(TF) workspace show)'?)
+	@addrs=$$($(TF) state list); \
 	if [ -z "$$addrs" ]; then echo "State is already empty."; exit 0; fi; \
-	echo "$$addrs" | tr '\n' '\0' | xargs -0 $(TF_BIN) state rm
+	echo "$$addrs" | tr '\n' '\0' | xargs -0 $(TF) state rm
 
 .PHONY: mvstate
 mvstate: ## Move/rename a resource in the state: make mvstate SRC DST
 	@$(call confirm,Move $(word 1,$(ARGS)) to $(word 2,$(ARGS)) in the state?)
-	$(TF_BIN) state mv $(QARGS)
+	$(TF) state mv $(QARGS)
 
 .PHONY: import
 import: init ## Import an existing object: make import ADDR ID
@@ -394,45 +466,45 @@ import: init ## Import an existing object: make import ADDR ID
 
 .PHONY: taint
 taint: ## Mark resources for replacement: make taint ADDR...
-	@for addr in $(QARGS); do $(TF_BIN) taint "$$addr"; done
+	@for addr in $(QARGS); do $(TF) taint "$$addr"; done
 
 .PHONY: untaint
 untaint: ## Remove the taint from resources: make untaint ADDR...
-	@for addr in $(QARGS); do $(TF_BIN) untaint "$$addr"; done
+	@for addr in $(QARGS); do $(TF) untaint "$$addr"; done
 
 .PHONY: taintm
 taintm: ## Taint every resource in a module: make taintm MODULE
-	@addrs=$$($(TF_BIN) state list 'module.$(patsubst module.%,%,$(ARGS))'); \
+	@addrs=$$($(TF) state list 'module.$(patsubst module.%,%,$(ARGS))'); \
 	if [ -z "$$addrs" ]; then $(call die,No resources found in module.$(patsubst module.%,%,$(ARGS))); fi; \
-	while IFS= read -r addr; do $(TF_BIN) taint "$$addr"; done <<< "$$addrs"
+	while IFS= read -r addr; do $(TF) taint "$$addr"; done <<< "$$addrs"
 
 .PHONY: untaintm
 untaintm: ## Untaint every resource in a module: make untaintm MODULE
-	@addrs=$$($(TF_BIN) state list 'module.$(patsubst module.%,%,$(ARGS))'); \
+	@addrs=$$($(TF) state list 'module.$(patsubst module.%,%,$(ARGS))'); \
 	if [ -z "$$addrs" ]; then $(call die,No resources found in module.$(patsubst module.%,%,$(ARGS))); fi; \
-	while IFS= read -r addr; do $(TF_BIN) untaint "$$addr" || true; done <<< "$$addrs"
+	while IFS= read -r addr; do $(TF) untaint "$$addr" || true; done <<< "$$addrs"
 
 .PHONY: taintfzf
 taintfzf: ## Pick resources to taint with fzf (TAB for multi-select)
 	@command -v fzf >/dev/null 2>&1 || $(call die,fzf is not installed)
-	@$(TF_BIN) state list | fzf -m | while IFS= read -r addr; do $(TF_BIN) taint "$$addr"; done
+	@$(TF) state list | fzf -m | while IFS= read -r addr; do $(TF) taint "$$addr"; done
 
 .PHONY: untaintfzf
 untaintfzf: ## Pick resources to untaint with fzf (TAB for multi-select)
 	@command -v fzf >/dev/null 2>&1 || $(call die,fzf is not installed)
-	@$(TF_BIN) state list | fzf -m | while IFS= read -r addr; do $(TF_BIN) untaint "$$addr"; done
+	@$(TF) state list | fzf -m | while IFS= read -r addr; do $(TF) untaint "$$addr"; done
 
 .PHONY: unlock
 unlock: ## Force-unlock the state; detects the lock ID if none given: make unlock [LOCK_ID]
 	@id='$(strip $(ARGS))'; \
 	if [ -z "$$id" ]; then \
 		$(call log,Looking for a state lock...); \
-		id=$$($(TF_BIN) plan -input=false -lock-timeout=0s $(TF_MORE_ARGS) 2>&1 | grep -oE 'ID:[[:space:]]+[0-9a-f-]+' | awk '{print $$2}' | head -n1 || true); \
+		id=$$($(TF) plan -input=false -lock-timeout=0s $(TF_MORE_ARGS) 2>&1 | grep -oE 'ID:[[:space:]]+[0-9a-f-]+' | awk '{print $$2}' | head -n1 || true); \
 		if [ -z "$$id" ]; then echo "No lock found."; exit 0; fi; \
 	fi; \
 	echo "Lock ID: $$id"; \
 	$(call confirm,Force-unlock state lock $$id? Make sure nobody else is running $(TF_BIN).); \
-	$(TF_BIN) force-unlock -force "$$id"
+	$(TF) force-unlock -force "$$id"
 
 #########################################
 ##@ Secrets (SOPS)
@@ -502,48 +574,59 @@ sops-decrypt: ## Print a decrypted file to stdout (never to disk): make sops-dec
 #########################################
 .PHONY: ws
 ws: ## List workspaces
-	$(TF_BIN) workspace list
+	$(TF) workspace list
 
 .PHONY: ws-select
 ws-select: ## Switch workspace: make ws-select NAME
-	$(TF_BIN) workspace select $(QARGS)
+	$(TF) workspace select $(QARGS)
 
 .PHONY: ws-new
 ws-new: ## Create and switch to a workspace: make ws-new NAME
-	$(TF_BIN) workspace new $(QARGS)
+	$(TF) workspace new $(QARGS)
 
 #########################################
 ##@ Inspect
 #########################################
 .PHONY: output
 output: ## Show outputs
-	$(TF_BIN) output
+	$(TF) output
 
 .PHONY: show
 show: ## Show the saved plan if there is one, else the state
 	@if [ -f "$(TF_PLAN_FILE)" ]; then \
 		$(call log,Saved plan $(TF_PLAN_FILE)); \
-		$(TF_BIN) show "$(TF_PLAN_FILE)"; \
+		$(TF) show "$(PLAN_OUT)"; \
 	else \
-		$(TF_BIN) show; \
+		$(TF) show; \
 	fi
+
+.PHONY: plan-md
+plan-md: ## Render the saved plan as Markdown (stdout, or PLAN_MD=file)
+	@command -v jq >/dev/null 2>&1 || $(call die,jq is not installed: https://jqlang.org)
+	@[ -f "$(TF_PLAN_FILE)" ] || $(call die,No saved plan at $(TF_PLAN_FILE). Run make plan first.)
+	@json=$$($(TF) show -json "$(PLAN_OUT)") || $(call die,$(TF_BIN) show -json failed); \
+	text=$$($(TF) show -no-color "$(PLAN_OUT)") || $(call die,$(TF_BIN) show failed); \
+	$(if $(PLAN_MD),exec > "$(PLAN_MD)";) \
+	printf '%s\n' "$$json" | jq -r --arg bin '$(notdir $(TF_BIN))' '$(PLAN_MD_JQ)'; \
+	printf '\n<details><summary>Full plan</summary>\n\n````text\n%s\n````\n\n</details>\n' "$$text"
+	@$(if $(PLAN_MD),$(call log,Wrote $(PLAN_MD)),:)
 
 .PHONY: providers
 providers: ## List providers and the modules that need them
-	$(TF_BIN) providers
+	$(TF) providers
 
 .PHONY: info
 info: ## Show version, providers, workspaces, state and outputs
 	@$(call log,Version)
-	@$(TF_BIN) version
+	@$(TF) version
 	@$(call log,Providers)
-	@$(TF_BIN) providers
+	@$(TF) providers
 	@$(call log,Workspaces)
-	@$(TF_BIN) workspace list
+	@$(TF) workspace list
 	@$(call log,State)
-	@$(TF_BIN) state list
+	@$(TF) state list
 	@$(call log,Outputs)
-	@$(TF_BIN) output
+	@$(TF) output
 
 .PHONY: console
 console: ## Open the interactive console
@@ -552,7 +635,7 @@ console: ## Open the interactive console
 .PHONY: graph
 graph: ## Render the dependency graph to graph.svg (needs graphviz)
 	@command -v dot >/dev/null 2>&1 || $(call die,dot (graphviz) is not installed)
-	$(TF_BIN) graph | dot -Tsvg > graph.svg
+	$(TF) graph | dot -Tsvg > graph.svg
 	@$(call log,Wrote graph.svg)
 
 #########################################
@@ -566,7 +649,7 @@ lint: ## Lint with tflint (container)
 .PHONY: trivy
 trivy: ## Scan for misconfigurations with trivy config (container)
 	@$(call log,trivy config)
-	$(CONTAINER_RUN) $(TRIVY_IMAGE) config /src
+	$(CONTAINER_RUN) $(TRIVY_CACHE) $(TRIVY_IMAGE) config /src
 
 .PHONY: tfsec
 tfsec: ## Deprecated: tfsec is now part of trivy, runs `make trivy`
@@ -596,6 +679,15 @@ megalint: ## Run MegaLinter (terraform flavor) on the whole repo (slow)
 .PHONY: scan
 scan: lint trivy ## lint + trivy
 
+.PHONY: pre-commit
+pre-commit: fmt-check pre-commit-init validate lint trivy ## Fast local gate: fmt-check, validate, lint, trivy
+
+# validate needs providers and modules, but not the backend.
+.PHONY: pre-commit-init
+pre-commit-init:
+	@$(call log,$(TF_BIN) init -backend=false)
+	@$(TF) init -backend=false -input=false >/dev/null
+
 #########################################
 ##@ Docs & Visuals
 #########################################
@@ -607,7 +699,7 @@ docs: ## Inject a terraform-docs table into README.md (container)
 .PHONY: rover
 rover: init ## Visualize the plan with Rover on http://localhost:9000 (container)
 	@$(call tf,plan $(TF_MORE_ARGS) -out=rover.tfplan)
-	$(TF_BIN) show -json rover.tfplan > plan.json
+	$(TF) show -json rover.tfplan > plan.json
 	@rm -f rover.tfplan
 	@$(if $(SOPS_ON),$(call warn,plan.json holds the decrypted secrets in plain text. Never commit it. make clean removes it.),:)
 	@$(call log,Rover on http://localhost:9000 (Ctrl+C to stop))
@@ -627,13 +719,35 @@ infracost: cost ## Alias for cost
 #########################################
 .PHONY: lock
 lock: init ## Update .terraform.lock.hcl for all TF_LOCK_PLATFORMS
-	$(TF_BIN) providers lock $(foreach p,$(TF_LOCK_PLATFORMS),-platform=$(p))
+	$(TF) providers lock $(foreach p,$(TF_LOCK_PLATFORMS),-platform=$(p))
 
 .PHONY: clean
 clean: ## Remove .terraform, plan files and generated files (lock file only with CLEAN_LOCK=yes)
 	@$(call confirm,Remove .terraform$(comma) $(TF_PLAN_FILE)$(comma) plan.json$(comma) graph.svg and .infracost$(if $(filter yes,$(CLEAN_LOCK)), and .terraform.lock.hcl)?)
 	rm -rf .terraform "$(TF_PLAN_FILE)" plan.json graph.svg .infracost
 	$(if $(filter yes,$(CLEAN_LOCK)),rm -f .terraform.lock.hcl)
+
+.PHONY: cache-clean
+cache-clean: ## Remove the trivy cache volume (TRIVY_CACHE_VOLUME)
+	@[ -n "$(TRIVY_CACHE_VOLUME)" ] || $(call die,TRIVY_CACHE_VOLUME is empty. There is no cache volume to remove.)
+	@if $(CONTAINER_ENGINE) volume inspect "$(TRIVY_CACHE_VOLUME)" >/dev/null 2>&1; then \
+		$(call confirm,Remove the trivy cache volume $(TRIVY_CACHE_VOLUME)?); \
+		$(CONTAINER_ENGINE) volume rm "$(TRIVY_CACHE_VOLUME)" >/dev/null; \
+		$(call log,Removed $(TRIVY_CACHE_VOLUME)); \
+	else \
+		echo "No volume named $(TRIVY_CACHE_VOLUME)."; \
+	fi
+
+.PHONY: hook-install
+hook-install: ## Install a git pre-commit hook that runs `make pre-commit` here
+	@git rev-parse --git-dir >/dev/null 2>&1 || $(call die,Not inside a git repository)
+	@hook="$$(git rev-parse --git-path hooks)/pre-commit"; \
+	if [ -e "$$hook" ] && [ "$(CONFIRM)" != "yes" ]; then $(call die,$$hook already exists. Re-run with CONFIRM=yes to overwrite it.); fi; \
+	mkdir -p "$$(dirname "$$hook")"; \
+	printf '%s\n' '#!/usr/bin/env bash' '# Installed by xxMake (make hook-install).' \
+		"exec make --no-print-directory -C '$(CURDIR)' -f '$(abspath $(firstword $(MAKEFILE_LIST)))' pre-commit" > "$$hook"; \
+	chmod +x "$$hook"; \
+	$(call log,Installed $$hook)
 
 .PHONY: tfk8s
 tfk8s: ## Convert Kubernetes input.yaml to converted.tf (needs tfk8s)
@@ -681,6 +795,7 @@ help: ## Show this help
 		'/^##@ / { printf "\n%s%s%s\n", g, substr($$0, 5), d; next } \
 		/^[a-zA-Z0-9_-]+:.*## / { name = $$0; sub(/:.*/, "", name); desc = $$0; sub(/^[^#]*## /, "", desc); printf "  %s%-14s%s %s\n", y, name, d, desc }' \
 		'$(SELF)'
+endif
 
 comma := ,
 hash := \#

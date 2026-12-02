@@ -35,8 +35,17 @@ out() { "$TF_BIN" output -raw "$1"; }
 step init
 step fmt-check
 step validate
+must_fail "plan-md without a saved plan" plan-md
 step plan
 [ -f tfplan ] || fail "plan did not write tfplan"
+step plan-md > plan.md
+grep -q '^\*\*'"$TF_BIN"' plan:\*\* 3 to create, 0 to update, 0 to replace, 0 to delete' plan.md || { cat plan.md; fail "plan-md summary"; }
+# shellcheck disable=SC2016 # backticks are Markdown here
+grep -q '^| create | `module.echo.terraform_data.echo` |$' plan.md || fail "plan-md table"
+grep -q '<details><summary>Full plan</summary>' plan.md || fail "plan-md details block"
+step plan-md PLAN_MD=plan2.md
+grep -q 'module.echo.terraform_data.echo' plan2.md || fail "PLAN_MD=file"
+rm -f plan.md plan2.md
 step apply
 [ ! -f tfplan ] || fail "apply did not remove tfplan"
 step output
@@ -104,6 +113,11 @@ EOF
 
   step plan 2>&1 | tee plan.log
   grep -q "decrypted secrets in plain text" plan.log || fail "no plan-file warning"
+  # The secret is in the plan (the JSON even holds it), but never in plan-md.
+  step plan-md PLAN_MD=plan.md
+  grep -q 'terraform_data.secret' plan.md || fail "plan-md misses the secret resource"
+  if grep -q from-sops-tfvars plan.md; then fail "plan-md leaked the SOPS secret"; fi
+  rm -f plan.md
   step apply
   [ "$(out secret)" = "from-sops-tfvars" ] || fail "saved plan did not pick up the SOPS tfvars"
 
