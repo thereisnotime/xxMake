@@ -10,8 +10,14 @@
 # `include path/to/Makefile` (template mode). Must stay the first line.
 SELF := $(lastword $(MAKEFILE_LIST))
 
+MAKE_VERSION := 2.1.0
+# update-self: UPDATE_CHANNEL=release downloads the latest GitHub release asset
+# and checks it against the release's SHA256SUMS. UPDATE_CHANNEL=master takes
+# the file from the master branch (MAKE_REPOSITORY), without a checksum.
+UPDATE_CHANNEL ?= release
+MAKE_RELEASE_URL ?= https://github.com/thereisnotime/xxMake/releases/latest/download
 MAKE_REPOSITORY ?= https://raw.githubusercontent.com/thereisnotime/xxMake/master/terraform/Makefile
-MAKE_VERSION := 2.0.0
+MAKE_ASSET := terraform.Makefile
 
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
@@ -635,20 +641,35 @@ tfk8s: ## Convert Kubernetes input.yaml to converted.tf (needs tfk8s)
 	tfk8s -f input.yaml -o converted.tf
 
 .PHONY: update-self
-update-self: ## Update this Makefile to the latest release
+update-self: ## Update this Makefile to the latest release (checksum verified)
 	@target='$(SELF)'; \
 	if [ "$$target" != "$(firstword $(MAKEFILE_LIST))" ]; then echo "Template mode: updating $$target"; fi; \
-	tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
-	curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$$tmp" '$(MAKE_REPOSITORY)' || $(call die,Download failed); \
-	[ -s "$$tmp" ] || $(call die,Downloaded file is empty); \
-	new=$$(grep -m1 '^MAKE_VERSION := ' "$$tmp" | awk '{print $$3}'); \
+	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	get() { curl -fsSL --connect-timeout 5 -H 'Cache-Control: no-cache, no-store' -o "$$2" "$$1"; }; \
+	file="$$tmp/$(MAKE_ASSET)"; \
+	case '$(UPDATE_CHANNEL)' in \
+	release) \
+		get '$(MAKE_RELEASE_URL)/$(MAKE_ASSET)' "$$file" || $(call die,Download of $(MAKE_RELEASE_URL)/$(MAKE_ASSET) failed); \
+		get '$(MAKE_RELEASE_URL)/SHA256SUMS' "$$tmp/SHA256SUMS" || $(call die,Could not download SHA256SUMS. Not updating.); \
+		line=$$(awk -v a='$(MAKE_ASSET)' '$$2 == a || $$2 == "*" a' "$$tmp/SHA256SUMS"); \
+		[ -n "$$line" ] || $(call die,SHA256SUMS has no entry for $(MAKE_ASSET). Not updating.); \
+		if command -v sha256sum >/dev/null 2>&1; then sum=(sha256sum); else sum=(shasum -a 256); fi; \
+		(cd "$$tmp" && printf '%s\n' "$$line" | "$${sum[@]}" -c --status -) || $(call die,Checksum mismatch for $(MAKE_ASSET). Not updating.); \
+		echo "Checksum OK." ;; \
+	master) \
+		$(call warn,UPDATE_CHANNEL=master takes the file from the master branch without a checksum.); \
+		get '$(MAKE_REPOSITORY)' "$$file" || $(call die,Download of $(MAKE_REPOSITORY) failed) ;; \
+	*) $(call die,UPDATE_CHANNEL must be release or master) ;; \
+	esac; \
+	[ -s "$$file" ] || $(call die,Downloaded file is empty); \
+	new=$$(grep -m1 '^MAKE_VERSION := ' "$$file" | awk '{print $$3}'); \
 	[ -n "$$new" ] || $(call die,Downloaded file has no MAKE_VERSION line); \
 	cur=$$(grep -m1 '^MAKE_VERSION := ' "$$target" | awk '{print $$3}'); \
 	printf 'Current: %b%s%b  Latest: %b%s%b\n' '$(YELLOW)' "$$cur" '$(DEFAULT)' '$(GREEN)' "$$new" '$(DEFAULT)'; \
 	if [ "$$cur" = "$$new" ] || [ "$$(printf '%s\n%s\n' "$$cur" "$$new" | sort -V | tail -n1)" = "$$cur" ]; then \
 		echo "Already up to date."; \
 	else \
-		cat "$$tmp" > "$$target"; \
+		cat "$$file" > "$$target"; \
 		$(call log,Updated $$target to $$new); \
 	fi
 
