@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "smoke.fullname" . }}-test
+  labels:
+    {{- include "smoke.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+    - name: wget
+      image: "{{ .Values.testImage.repository }}:{{ .Values.testImage.tag }}"
+      command: ["wget", "-q", "-O", "-", "http://{{ include "smoke.fullname" . }}:{{ .Values.service.port }}/"]
+      resources:
+        {{- toYaml .Values.resources | nindent 8 }}
+      securityContext:
+        {{- include "smoke.securityContext" . | nindent 8 }}

@@ -1,0 +1,3 @@
+# Used by the smoke test's upgrade step.
+replicaCount: 2
+message: upgraded
