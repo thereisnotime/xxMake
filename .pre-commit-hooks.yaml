@@ -1,0 +1,33 @@
+# Hooks for the pre-commit framework (https://pre-commit.com). Each one runs
+# `make pre-commit` with YOUR copy of the xxMake Makefile, so the Makefile has
+# to be in the repo. It runs from the repo root; point it at the folder with
+# the Makefile with `args: [-C, path/to/dir]`.
+#
+#   - repo: https://github.com/thereisnotime/xxMake
+#     rev: v2.1.0
+#     hooks:
+#       - id: xxmake-terraform
+#         args: [-C, infra/app]
+- id: xxmake-terraform
+  name: xxMake terraform pre-commit (fmt-check, validate, tflint, trivy)
+  entry: make pre-commit
+  language: system
+  files: \.(tf|tfvars|tftest\.hcl)$
+  pass_filenames: false
+  require_serial: true
+
+- id: xxmake-docker
+  name: xxMake docker pre-commit (hadolint)
+  entry: make pre-commit
+  language: system
+  files: (^|/)(Dockerfile|Containerfile)[^/]*$|\.(dockerfile|containerfile)$
+  pass_filenames: false
+  require_serial: true
+
+- id: xxmake-helm
+  name: xxMake helm pre-commit (helm lint, kubeconform)
+  entry: make pre-commit
+  language: system
+  files: (^|/)(Chart\.(yaml|lock)|values[^/]*\.ya?ml|templates/.+)$
+  pass_filenames: false
+  require_serial: true
