@@ -113,6 +113,8 @@ need_local_chart = [ -f '$(CHART)/Chart.yaml' ] || $(call die,$@ needs a local c
 # when a recipe needs it.
 HELM_MAJOR = $(eval HELM_MAJOR := $(shell $(HELM_BIN) version --template '{{.Version}}' 2>/dev/null | sed -E 's/^v?([0-9]+).*/\1/'))$(HELM_MAJOR)
 ATOMIC = $(if $(filter 2 3,$(HELM_MAJOR)),--atomic,--rollback-on-failure)
+# Helm 3 fails --logs when the chart deletes its test pod on success, so only Helm 4 gets it.
+TEST_LOGS = $(if $(filter 2 3,$(HELM_MAJOR)),,--logs)
 has_diff = $(HELM_BIN) plugin list 2>/dev/null | awk 'NR > 1 && $$1 == "diff" { f = 1 } END { exit !f }'
 diff_hint = The helm-diff plugin is not installed. Install it with: $(HELM_BIN) plugin install https://github.com/databus23/helm-diff (Helm 4: add --verify=false)
 
@@ -374,7 +376,7 @@ test: ## Run the release tests (helm test)
 	@$(ctx_check)
 	@$(banner)
 	@$(wait_prep) \
-	$(HELM_KW) test '$(RELEASE)' --logs --timeout '$(HELM_TIMEOUT)' $(KUBE_FLAGS)
+	$(HELM_KW) test '$(RELEASE)' $(TEST_LOGS) --timeout '$(HELM_TIMEOUT)' $(KUBE_FLAGS)
 
 #########################################
 ##@ Secrets (SOPS)
