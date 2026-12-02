@@ -1,6 +1,6 @@
 # terraform
 
-A Makefile for Terraform and OpenTofu layers. It wraps the commands you run every day, adds a plan/apply flow that never applies something you did not review, runs linters and scanners in containers, and decrypts SOPS secrets on the fly.
+A Makefile for Terraform and OpenTofu layers, and for Terragrunt units. It wraps the commands you run every day, adds a plan/apply flow that never applies something you did not review, runs linters and scanners in containers, and decrypts SOPS secrets on the fly.
 
 Same targets, same variables and same behaviour as the justfile in [xxJust](https://github.com/thereisnotime/xxJust/tree/master/terraform).
 
@@ -13,22 +13,28 @@ Same targets, same variables and same behaviour as the justfile in [xxJust](http
 - [Targets](#targets)
 - [Variables](#variables)
 - [Secrets with SOPS](#secrets-with-sops)
+- [Terragrunt](#terragrunt)
+- [Plan as Markdown](#plan-as-markdown)
+- [Pre-commit](#pre-commit)
+- [Stuck state locks](#stuck-state-locks)
 - [Notes](#notes)
 - [Migrating from 1.x](#migrating-from-1x)
 
 ## Install
 
-Drop the file next to your `main.tf`:
+Drop the file next to your `main.tf`. The release asset comes with a checksum:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/thereisnotime/xxMake/master/terraform/Makefile -o Makefile
+curl -fsSLO https://github.com/thereisnotime/xxMake/releases/latest/download/terraform.Makefile
+curl -fsSL https://github.com/thereisnotime/xxMake/releases/latest/download/SHA256SUMS | sha256sum -c --ignore-missing
+mv terraform.Makefile Makefile
 make help
 make req      # checks the binary, the container engine and optional tools
 ```
 
-It picks `terraform` when it is on your PATH and falls back to `tofu`. Force either one with `TF_BIN=tofu make plan` or `TF_BIN=tofu` in `.env`.
+It picks `terraform` when it is on your PATH and falls back to `tofu`. Force either one with `TF_BIN=tofu make plan` or `TF_BIN=tofu` in `.env`. `TF_BIN=terragrunt` works too, see [Terragrunt](#terragrunt).
 
-Needs GNU Make 4.x, bash, curl, and podman or docker for the container based targets.
+Needs GNU Make 4.x, bash, curl, and podman or docker for the container based targets. `plan-md` needs jq.
 
 ## Update
 
@@ -36,7 +42,29 @@ Needs GNU Make 4.x, bash, curl, and podman or docker for the container based tar
 make update-self
 ```
 
-It downloads the latest file to a temp file, checks that it is not empty and has a `MAKE_VERSION` line, compares versions with `sort -V`, and only replaces your copy when the download is newer. GitHub caches raw files for about 5 minutes. Set `MAKE_REPOSITORY` to update from a fork, or from a `file://` URL when testing.
+By default (`UPDATE_CHANNEL=release`) it downloads `terraform.Makefile` and `SHA256SUMS` from the latest GitHub release into a temp dir and checks the file against its line in `SHA256SUMS`. A missing `SHA256SUMS`, a missing line or a mismatch stops the update and leaves your file alone. Then it compares versions with `sort -V` and only replaces your copy when the download is newer.
+
+`UPDATE_CHANNEL=master` takes the file from the master branch instead (`MAKE_REPOSITORY`), the 2.0.0 behaviour. There is no checksum for that, so it warns. `MAKE_RELEASE_URL` points the release channel somewhere else, for a fork or a `file://` directory when testing.
+
+```mermaid
+flowchart LR
+    us([make update-self]) --> ch{UPDATE_CHANNEL}
+    ch -- release --> dl["download terraform.Makefile<br/>and SHA256SUMS"]
+    dl --> sum{"sha256sum -c<br/>matches?"}
+    sum -- no, or SHA256SUMS missing --> stop["fail, file untouched"]
+    sum -- yes --> ver{"newer?<br/>sort -V"}
+    ch -- master --> raw["download from master<br/>no checksum, warns"]
+    raw --> ver
+    ver -- yes --> write["replace the Makefile<br/>(or the included file)"]
+    ver -- no --> same["Already up to date"]
+
+    classDef maint fill:#475569,stroke:#1E293B,color:#fff
+    classDef ok fill:#059669,stroke:#064E3B,color:#fff
+    classDef bad fill:#DC2626,stroke:#7F1D1D,color:#fff
+    class us,ch,dl,sum,ver,raw maint
+    class write,same ok
+    class stop bad
+```
 
 ## Template mode
 
@@ -54,12 +82,12 @@ sequenceDiagram
     actor You
     participant Stub as layers/app/Makefile (stub)
     participant Lib as lib/terraform.mk
-    participant GH as GitHub raw
+    participant GH as GitHub release
     You->>Stub: make update-self
     Stub->>Lib: include, recipe runs with SELF = lib/terraform.mk
-    Lib->>GH: curl MAKE_REPOSITORY into a temp file
-    GH-->>Lib: latest Makefile
-    Lib->>Lib: not empty? has a MAKE_VERSION line?
+    Lib->>GH: curl terraform.Makefile and SHA256SUMS into a temp dir
+    GH-->>Lib: latest release asset + checksums
+    Lib->>Lib: checksum matches? not empty? has a MAKE_VERSION line?
     alt download is newer (sort -V)
         Lib->>Lib: overwrite lib/terraform.mk
         Lib-->>You: Updated to the new version
@@ -79,6 +107,8 @@ flowchart LR
     tplan(["make tplan ADDR..."]) --> file
     pdestroy([make plan-destroy]) --> file
     file --> review{"you review<br/>the plan"}
+    file --> md(["make plan-md<br/>Markdown for the PR"])
+    md --> review
     review -- looks right --> apply([make apply])
     review -- needs work --> plan
     apply --> done["applied, tfplan deleted"]
@@ -89,7 +119,9 @@ flowchart LR
     classDef planapply fill:#059669,stroke:#064E3B,color:#fff
     classDef neutral fill:#475569,stroke:#1E293B,color:#fff
     class init,fmt,validate core
+    classDef inspect fill:#7C3AED,stroke:#4C1D95,color:#fff
     class plan,tplan,pdestroy,apply,refresh,nofile planapply
+    class md inspect
     class file,review,done,prompt neutral
 ```
 
@@ -101,14 +133,14 @@ flowchart LR
 flowchart LR
     mk["terraform/Makefile"]
     mk --> core["Core<br/>init · upgrade · migrate · reconfigure<br/>validate · fmt · fmt-check · test · version · req"]
-    mk --> pa["Plan & Apply<br/>plan · apply · tplan · tapply<br/>plan-destroy · destroy · refresh · all"]
+    mk --> pa["Plan & Apply<br/>plan · apply · tplan · tapply<br/>plan-destroy · destroy · refresh · all · run-all"]
     mk --> state["State<br/>state · state-show · statepull · statepush · statebackup<br/>rmstate · rmstateall · mvstate · import<br/>taint · untaint · taintm · untaintm · taintfzf · untaintfzf · unlock"]
     mk --> secrets["Secrets (SOPS)<br/>sops-files · sops-check · sops-edit<br/>sops-encrypt · sops-decrypt"]
     mk --> ws["Workspaces<br/>ws · ws-select · ws-new"]
-    mk --> inspect["Inspect<br/>output · show · providers · info · console · graph"]
-    mk --> qs["Quality & Security<br/>lint · trivy · tfsec · checkov · kics<br/>semgrep · megalint · scan"]
+    mk --> inspect["Inspect<br/>output · show · plan-md · providers · info · console · graph"]
+    mk --> qs["Quality & Security<br/>lint · trivy · tfsec · checkov · kics<br/>semgrep · megalint · scan · pre-commit"]
     mk --> docs["Docs & Visuals<br/>docs · rover · cost · infracost"]
-    mk --> maint["Maintenance<br/>lock · clean · tfk8s · update-self · help"]
+    mk --> maint["Maintenance<br/>lock · clean · cache-clean · hook-install<br/>tfk8s · update-self · help"]
 
     classDef root fill:#1F2937,stroke:#111827,color:#fff
     classDef core fill:#4F46E5,stroke:#312E81,color:#fff
@@ -149,7 +181,7 @@ Targets marked with ⚠ ask for confirmation. `CONFIRM=yes` skips the question.
 | `fmt-check` | `fmt -check -recursive -diff`, for CI | `make fmt-check` |
 | `test` | `test` (`*.tftest.hcl`) | `make test` |
 | `version` | xxMake, binary and engine versions | `make version` |
-| `req` | Checks the binary (terraform >= 1.5, tofu >= 1.6), the engine, and optional tools | `make req` |
+| `req` | Checks the binary (terraform >= 1.5, tofu >= 1.6; with terragrunt also the binary it wraps), the engine, and optional tools (terragrunt, jq, sops, ...) | `make req` |
 
 ### 🚀 Plan & Apply
 
@@ -163,6 +195,7 @@ Targets marked with ⚠ ask for confirmation. `CONFIRM=yes` skips the question.
 | `destroy` | Interactive destroy | `make destroy` |
 | `refresh` | `apply -refresh-only`, interactive | `make refresh` |
 | `all` | init, fmt, validate, plan. Never applies | `make all` |
+| `run-all` | Terragrunt only: `terragrunt run --all -- CMD` in every unit below. `apply`/`destroy` need `CONFIRM=yes` | `make run-all plan` |
 
 `-target` pulls in everything the targeted resources depend on, so `tplan`/`tapply` print a warning. Use them for exceptions, not as a habit.
 
@@ -185,7 +218,7 @@ Targets marked with ⚠ ask for confirmation. `CONFIRM=yes` skips the question.
 | `untaintm` | Untaints every resource in a module | `make untaintm module.app` |
 | `taintfzf` | Pick resources to taint with fzf (TAB = multi) | `make taintfzf` |
 | `untaintfzf` | Pick resources to untaint with fzf | `make untaintfzf` |
-| `unlock` ⚠ | `force-unlock`; finds the lock ID itself when you give none | `make unlock` or `make unlock 1b2c3d4e-...` |
+| `unlock` ⚠ | `force-unlock`; finds the lock ID itself when you give none (see [Stuck state locks](#stuck-state-locks)) | `make unlock` or `make unlock 1b2c3d4e-...` |
 
 ### 🔐 Secrets (SOPS)
 
@@ -211,6 +244,7 @@ Targets marked with ⚠ ask for confirmation. `CONFIRM=yes` skips the question.
 | --- | --- | --- |
 | `output` | `output` | `make output` |
 | `show` | Shows `tfplan` if there is one, else the state | `make show` |
+| `plan-md` | `tfplan` as Markdown: counts, address table, full plan in `<details>`. Stdout or `PLAN_MD=file` | `make plan-md PLAN_MD=plan.md` |
 | `providers` | `providers` | `make providers` |
 | `info` | Version, providers, workspaces, state and outputs | `make info` |
 | `console` | `console` (with SOPS variables loaded) | `make console` |
@@ -230,6 +264,7 @@ All of these run in containers, so the only thing to install is podman or docker
 | `semgrep` | `semgrep scan --config auto` | `make semgrep` |
 | `megalint` | MegaLinter terraform flavor on the whole repo (slow) | `make megalint` |
 | `scan` | `lint` + `trivy` | `make scan` |
+| `pre-commit` | Fast local gate: `fmt-check`, `validate` (after `init -backend=false`), `lint`, `trivy` | `make pre-commit` |
 
 ### 📚 Docs & Visuals
 
@@ -246,8 +281,10 @@ All of these run in containers, so the only thing to install is podman or docker
 | --- | --- | --- |
 | `lock` | `providers lock` for every platform in `TF_LOCK_PLATFORMS` | `make lock` |
 | `clean` ⚠ | Removes `.terraform`, `tfplan`, `plan.json`, `graph.svg`, `.infracost` (lock file only with `CLEAN_LOCK=yes`) | `make clean CONFIRM=yes` |
+| `cache-clean` ⚠ | Removes the trivy cache volume (`TRIVY_CACHE_VOLUME`). `clean` never touches it | `make cache-clean` |
+| `hook-install` | Writes `.git/hooks/pre-commit` that runs `make pre-commit` in this folder. Won't overwrite a hook without `CONFIRM=yes` | `make hook-install` |
 | `tfk8s` | Converts `input.yaml` to `converted.tf` (needs tfk8s) | `make tfk8s` |
-| `update-self` | Updates the Makefile | `make update-self` |
+| `update-self` | Updates the Makefile from the latest release, checksum verified | `make update-self` |
 | `help` | Lists the targets | `make` |
 
 ## Variables
@@ -256,7 +293,7 @@ Set them in the environment, in `.env` next to where you run make, or on the com
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `TF_BIN` | `terraform` if on PATH, else `tofu` | |
+| `TF_BIN` | `terraform` if on PATH, else `tofu` | `terragrunt` works too. Terragrunt picks its binary from `TG_TF_PATH` (default `tofu`) |
 | `TF_PLAN_FILE` | `tfplan` | Saved plan used by plan/apply/show |
 | `TF_PARALLELISM` | `20` | |
 | `TF_MORE_ARGS` | `-compact-warnings` | Passed to plan, apply, destroy and refresh |
@@ -264,6 +301,11 @@ Set them in the environment, in `.env` next to where you run make, or on the com
 | `TF_LOCK_PLATFORMS` | `linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64` | Used by `lock` |
 | `CONFIRM` | empty | `yes` skips the confirmation prompts |
 | `CLEAN_LOCK` | empty | `yes` makes `clean` delete `.terraform.lock.hcl` too |
+| `PLAN_MD` | empty | File for `plan-md`; empty prints to stdout |
+| `TRIVY_CACHE_VOLUME` | `xx-trivy-cache` | Named volume for trivy's DB, shared with the docker and helm files. Empty = no cache |
+| `UPDATE_CHANNEL` | `release` | `release` (checksum verified) or `master` (no checksum) |
+| `MAKE_RELEASE_URL` | `https://github.com/thereisnotime/xxMake/releases/latest/download` | Where `update-self` gets `terraform.Makefile` and `SHA256SUMS` |
+| `MAKE_REPOSITORY` | raw `master/terraform/Makefile` | Used by `UPDATE_CHANNEL=master` |
 | `CONTAINER_ENGINE` | `podman` if on PATH, else `docker` | |
 | `SOPS_DECRYPT` | `auto` | `auto`, `true` (must decrypt) or `false` |
 | `SOPS_VAR_FILES` | auto-detected | Encrypted `*.sops.tfvars`, `*.enc.tfvars`, `*.sops.tfvars.json`, `*.enc.tfvars.json` |
@@ -323,6 +365,7 @@ A saved plan contains the decrypted values in plain text. Never commit it; `make
 .terraform/
 tfplan
 plan.json
+plan.md
 graph.svg
 .infracost/
 state-backups/
@@ -331,6 +374,110 @@ state-backups/
 ```
 
 `SOPS_DECRYPT=auto` decrypts when it finds files, and only warns when sops is missing or a file can't be decrypted. `true` makes sops required and turns every failure into an error, including finding no encrypted files at all. `false` leaves sops out completely.
+
+## Terragrunt
+
+Set `TF_BIN=terragrunt` (in `.env` or the environment) and the Makefile drives a Terragrunt unit like a plain layer. Every command goes through `terragrunt run -- <command>`, the CLI of terragrunt 0.80 and later; older releases get the command directly (`terragrunt plan`). The plan file is passed as an absolute path, so units with `terraform { source = ... }`, which run in `.terragrunt-cache`, still write `tfplan` next to your `terragrunt.hcl`. Terragrunt itself picks `tofu` or `terraform` through `TG_TF_PATH`.
+
+From the folder above the units, `run-all` runs one command in all of them, in dependency order:
+
+```bash
+make run-all plan
+make run-all ARGS="plan -lock=false"           # flags go through ARGS
+make run-all apply CONFIRM=yes                  # interactive per unit (--no-auto-approve)
+make run-all apply CONFIRM=yes TF_AUTO_APPROVE=true   # CI
+```
+
+`apply` and `destroy` refuse to run without `CONFIRM=yes`. Terragrunt normally adds `-auto-approve` to every unit in `run --all`; the Makefile passes `--no-auto-approve` unless `TF_AUTO_APPROVE=true`, so each unit still shows its plan and asks. `run-all` does not decrypt SOPS files; with Terragrunt use `sops_decrypt_file()` in `terragrunt.hcl`.
+
+```mermaid
+flowchart LR
+    root(["make run-all plan<br/>(stack root)"]) --> tg["terragrunt run --all<br/>-- plan"]
+    tg --> net["network/<br/>terragrunt.hcl"]
+    tg --> app["app/<br/>dependency: network"]
+    net -. outputs .-> app
+    unit(["make plan<br/>(in one unit)"]) --> one["terragrunt run --<br/>plan -out=/abs/tfplan"]
+    confirm{"apply / destroy?"} -- "CONFIRM=yes" --> tg
+    confirm -- "no CONFIRM" --> refuse["refused"]
+
+    classDef planapply fill:#059669,stroke:#064E3B,color:#fff
+    classDef neutral fill:#475569,stroke:#1E293B,color:#fff
+    classDef qs fill:#DC2626,stroke:#7F1D1D,color:#fff
+    class root,unit,tg,one planapply
+    class net,app,confirm neutral
+    class refuse qs
+```
+
+## Plan as Markdown
+
+`make plan-md` turns the saved plan into Markdown for a pull request comment or a CI job summary:
+
+```bash
+make plan
+make plan-md PLAN_MD=plan.md          # or: make plan-md >> "$GITHUB_STEP_SUMMARY"
+```
+
+The counts and the table of addresses come from `show -json`, using only the addresses and actions, never the values in the JSON. The full plan sits in a `<details>` block and comes from `show -no-color`, which prints `(sensitive value)` for everything marked sensitive, including variables loaded from SOPS files as long as the variable is declared `sensitive = true`.
+
+```markdown
+**terraform plan:** 3 to create, 0 to update, 0 to replace, 0 to delete
+
+| Action | Address |
+| --- | --- |
+| create | `terraform_data.smoke` |
+| create | `terraform_data.secret` |
+| create | `module.echo.terraform_data.echo` |
+
+<details><summary>Full plan</summary>
+...
+</details>
+```
+
+## Pre-commit
+
+`make pre-commit` is the quick gate to run before committing: `fmt-check`, `validate` (after an `init -backend=false`, so no backend credentials are needed), `lint` (tflint) and `trivy`. Two ways to run it on every commit:
+
+```bash
+make hook-install                  # writes .git/hooks/pre-commit -> make -C <this dir> pre-commit
+make hook-install CONFIRM=yes      # replace an existing hook
+```
+
+Or with the [pre-commit](https://pre-commit.com) framework, which runs `make pre-commit` against the Makefile in your repo:
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/thereisnotime/xxMake
+    rev: v2.1.0
+    hooks:
+      - id: xxmake-terraform
+        args: [-C, infra/app]      # folder with the Makefile
+```
+
+trivy keeps its vulnerability DB in the `TRIVY_CACHE_VOLUME` volume (`xx-trivy-cache`), so only the first run downloads it. `make cache-clean` removes the volume.
+
+## Stuck state locks
+
+`make unlock` without an ID runs a plan with `-lock-timeout=0s`, reads the lock ID from the error, and force-unlocks it after asking. With an ID it unlocks that one. CI checks this against a real stale lock: an apply that holds the lock on an http backend is killed with SIGKILL, then `make unlock CONFIRM=yes` has to clear it.
+
+```mermaid
+sequenceDiagram
+    participant CI as crashed apply
+    participant BE as state backend
+    actor You
+    participant Make as make unlock
+    CI->>BE: LOCK (then killed)
+    Note over BE: lock stays behind
+    You->>Make: make unlock
+    Make->>BE: plan -lock-timeout=0s
+    BE-->>Make: locked, ID: 1b2c...
+    Make->>You: Force-unlock 1b2c...? [y/N]
+    You->>Make: y (or CONFIRM=yes)
+    Make->>BE: force-unlock -force 1b2c...
+    BE-->>Make: unlocked
+```
+
+Not every backend can do this. S3 (`use_lockfile`), GCS, azurerm, http and kubernetes keep the lock as an object, so it outlives the process and force-unlock removes it. The `pg` backend uses advisory locks that die with the database session: a stale pg lock can't exist, and force-unlock from another process is a no-op. Some backends also report the caller's lock info instead of the holder's; then pass the ID yourself.
 
 ## Notes
 
@@ -350,3 +497,5 @@ state-backups/
 - `clean` asks first and keeps `.terraform.lock.hcl` unless `CLEAN_LOCK=yes`.
 - `.env` is optional now, and every setting can be overridden.
 - The 1.x `update-self` only works in template mode. If you copied the Makefile directly, run the `curl` from [Install](#install) once; from 2.0.0 on `make update-self` works in both setups.
+
+From 2.0.0 to 2.1.0 nothing changes for existing targets. A 2.0.0 `make update-self` still pulls from master; after that, updates come from the releases with a checksum.
