@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      # Every file that ships as a release asset, as <dir>/Makefile.
+      COMPONENTS: terraform docker helm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that every version line matches the tag
+        run: |
+          want="${TAG#v}"
+          bad=0
+          for c in $COMPONENTS; do
+            file="$c/Makefile"
+            if [ ! -f "$file" ]; then
+              echo "::error file=$file::$file is missing"; bad=1; continue
+            fi
+            have=$(grep -m1 '^MAKE_VERSION := ' "$file" | awk '{print $3}')
+            if [ "$have" != "$want" ]; then
+              echo "::error file=$file::MAKE_VERSION is '$have', the tag says '$want'"; bad=1
+            else
+              echo "$file: $have"
+            fi
+          done
+          exit "$bad"
+
+      - name: Build the assets and SHA256SUMS
+        run: |
+          mkdir dist
+          for c in $COMPONENTS; do
+            make -n -f "$c/Makefile" > /dev/null
+            cp "$c/Makefile" "dist/$c.Makefile"
+          done
+          (cd dist && sha256sum ./*.Makefile | sed 's#  \./#  #' > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="${TAG#v}" '
+            $0 ~ "^## " { if (found) exit; if ($2 == v) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error file=CHANGELOG.md::No '## ${TAG#v}' section in CHANGELOG.md"
+            exit 1
+          fi
+          cat notes.md
+
+      - name: Create the GitHub release
+        run: gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md --verify-tag
