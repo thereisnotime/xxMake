@@ -1,81 +1,107 @@
 #!/usr/bin/env bash
 # Parity check between xxMake and xxJust. The same script lives in both repos.
 #
-#   tests/parity.sh <xxmake-dir> <xxjust-dir>
+#   tests/parity.sh XXMAKE_DIR XXJUST_DIR
 #
-# For each component (terraform, docker, helm) it compares <xxmake-dir>/<c>/Makefile
-# with <xxjust-dir>/<c>/justfile:
-#   targets    Make: targets with a `## ` help comment. just: public recipes plus
-#              aliases (`just --dump --dump-format json`), so `infracost: cost`
-#              in Make matches `alias infracost := cost` in just.
-#   variables  Make: `NAME ?=` and `ifeq ($(origin NAME),undefined)`. just:
-#              `[export] NAME := env("NAME", ...)`. MAKE_* and JUST_* are both
-#              read as XX_* (MAKE_REPOSITORY == JUST_REPOSITORY).
-# A component missing on either side is skipped with a warning. Any other
-# difference fails. Needs bash, awk, just and jq.
+# For every component (terraform, docker, helm) it compares <XXMAKE_DIR>/<c>/Makefile with
+# <XXJUST_DIR>/<c>/justfile:
+#   1. targets: every `target: ## description` line of the Makefile (with the `##@ Section` it is
+#      in) against every public recipe and alias of the justfile (with its [group]). An alias counts
+#      as a target in its recipe's group, the same as a one-line Make alias target.
+#   2. variables: the public, overridable ones. Make: `NAME ?=` and
+#      `ifeq ($(origin NAME),undefined)` blocks. just: `NAME := env("NAME", ...)`.
+#      A MAKE_ or JUST_ prefix (MAKE_REPOSITORY / JUST_REPOSITORY, ...) is treated as the same name.
+# A component that is missing on either side is skipped with a warning. Any difference fails.
+#
+# Needs bash, awk, sort, diff, jq and just (JUST=/path/to/just to pick one). Exit codes:
+# 0 = in parity, 1 = drift, 2 = usage error or a tool is missing.
 set -euo pipefail
 
-usage() { echo "usage: $0 <xxmake-dir> <xxjust-dir>" >&2; exit 2; }
-[ $# -eq 2 ] || usage
-mk_root=$1
-jf_root=$2
-[ -d "$mk_root" ] && [ -d "$jf_root" ] || usage
-for tool in just jq awk; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "parity: $tool is not installed" >&2; exit 2; }
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 XXMAKE_DIR XXJUST_DIR" >&2
+    exit 2
+fi
+make_dir=$1
+just_dir=$2
+JUST=${JUST:-just}
+for tool in "$JUST" jq awk diff; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "parity: $tool is not installed" >&2
+        exit 2
+    }
 done
 
 warn() {
-  if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::$*"; else echo "WARN: $*" >&2; fi
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::$*"; else echo "warning: $*" >&2; fi
+}
+error() {
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error::$*"; else echo "error: $*" >&2; fi
 }
 
 make_targets() {
-  awk '/^[a-zA-Z0-9_-]+:.*## / { sub(/:.*/, ""); print }' "$1" | sort -u
-}
-just_targets() {
-  just --justfile "$1" --dump --dump-format json \
-    | jq -r '(.recipes | to_entries[] | select(.value.private | not) | .key), (.aliases | keys[])' \
-    | sort -u
-}
-make_vars() {
-  {
-    sed -nE 's/^([A-Z][A-Z0-9_]*)[[:space:]]*\?=.*/\1/p' "$1"
-    sed -nE 's/^ifeq \(\$\(origin ([A-Z][A-Z0-9_]*)\),undefined\).*/\1/p' "$1"
-  } | sed 's/^MAKE_/XX_/' | sort -u
-}
-just_vars() {
-  sed -nE 's/^(export[[:space:]]+)?([A-Z][A-Z0-9_]*)[[:space:]]*:=[[:space:]]*env\("[A-Z0-9_]+".*/\2/p' "$1" \
-    | sed 's/^JUST_/XX_/' | sort -u
+    awk '
+        /^##@ / { group = substr($0, 5); next }
+        /^[a-zA-Z0-9_.-]+:.*## / { name = $0; sub(/:.*/, "", name); print group "\t" name }
+    ' "$1" | sort -u
 }
 
-# compare <what> <component> <make list> <just list>
+just_targets() {
+    "$JUST" --justfile "$1" --dump --dump-format json | jq -r '
+        def group: [.attributes[] | objects | .group // empty] | first // "";
+        .recipes as $r
+        | ([$r[] | select(.private | not) | "\(group)\t\(.name)"]
+           + [.aliases[] | select(.private // false | not) | "\($r[.target] | group)\t\(.name)"])[]
+    ' | sort -u
+}
+
+normalize_vars() { sed -E 's/^(MAKE|JUST)_/XX_/' | sort -u; }
+
+make_vars() {
+    {
+        sed -nE 's/^(export[[:space:]]+|override[[:space:]]+)?([A-Z][A-Z0-9_]*)[[:space:]]*\?=.*/\2/p' "$1"
+        sed -nE 's/^ifeq[[:space:]]*\(\$\(origin[[:space:]]+([A-Z][A-Z0-9_]*)\),[[:space:]]*undefined\).*/\1/p' "$1"
+    } | normalize_vars
+}
+
+just_vars() {
+    sed -nE 's/^(export[[:space:]]+)?([A-Z][A-Z0-9_]*)[[:space:]]*:=[[:space:]]*env\(.*/\2/p' "$1" | normalize_vars
+}
+
 compare() {
-  local only_make only_just
-  only_make=$(comm -23 <(printf '%s\n' "$3") <(printf '%s\n' "$4") | sed '/^$/d')
-  only_just=$(comm -13 <(printf '%s\n' "$3") <(printf '%s\n' "$4") | sed '/^$/d')
-  if [ -z "$only_make" ] && [ -z "$only_just" ]; then
-    echo "ok   $2 $1 ($(printf '%s\n' "$3" | sed '/^$/d' | wc -l | tr -d ' '))"
-    return 0
-  fi
-  echo "DIFF $2 $1"
-  [ -z "$only_make" ] || printf '%s\n' "$only_make" | sed 's/^/  only in xxMake: /'
-  [ -z "$only_just" ] || printf '%s\n' "$only_just" | sed 's/^/  only in xxJust: /'
-  return 1
+    # compare LABEL MAKE_LIST JUST_LIST
+    local out
+    if out=$(diff --label "xxMake $1" --label "xxJust $1" -u <(printf '%s\n' "$2") <(printf '%s\n' "$3")); then
+        echo "ok: $1 ($(printf '%s\n' "$2" | grep -c .) entries)"
+        return 0
+    fi
+    error "$1 differs (- only in xxMake, + only in xxJust)"
+    printf '%s\n' "$out" | tail -n +3 | awk -F '\t' '
+        /^[-+]/ { if (NF > 1) printf "%s %s  [%s]\n", substr($1, 1, 1), $2, substr($1, 2); else print }'
+    return 1
 }
 
 status=0
 checked=0
 for c in terraform docker helm; do
-  mk="$mk_root/$c/Makefile"
-  jf="$jf_root/$c/justfile"
-  if [ ! -f "$mk" ] || [ ! -f "$jf" ]; then
-    warn "parity: skipping $c ($( [ -f "$mk" ] || printf 'no %s ' "$mk")$( [ -f "$jf" ] || printf 'no %s' "$jf"))"
-    continue
-  fi
-  checked=$((checked + 1))
-  compare targets "$c" "$(make_targets "$mk")" "$(just_targets "$jf")" || status=1
-  compare variables "$c" "$(make_vars "$mk")" "$(just_vars "$jf")" || status=1
+    mk="$make_dir/$c/Makefile"
+    jf="$just_dir/$c/justfile"
+    if [ ! -f "$mk" ] || [ ! -f "$jf" ]; then
+        warn "skipping $c: $([ -f "$mk" ] || echo "$mk") $([ -f "$jf" ] || echo "$jf") not found"
+        continue
+    fi
+    checked=$((checked + 1))
+    echo "== $c"
+    if ! jt=$(just_targets "$jf"); then
+        error "$JUST could not read $jf"
+        exit 2
+    fi
+    compare "$c targets" "$(make_targets "$mk")" "$jt" || status=1
+    compare "$c variables" "$(make_vars "$mk")" "$(just_vars "$jf")" || status=1
 done
 
-[ "$checked" -gt 0 ] || { echo "parity: nothing to compare" >&2; exit 2; }
-[ "$status" -eq 0 ] && echo "xxMake and xxJust are in parity." || echo "xxMake and xxJust have drifted." >&2
+if [ "$checked" -eq 0 ]; then
+    error "no component found in both $make_dir and $just_dir"
+    exit 2
+fi
+if [ "$status" -eq 0 ]; then echo "parity: OK"; else echo "parity: DRIFT" >&2; fi
 exit "$status"
