@@ -1,0 +1,189 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "customManagers": [
+    {
+      "description": "Tool images pinned in the Makefiles (*_IMAGE ?= registry/name:tag)",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/(^|/)Makefile$/"
+      ],
+      "matchStrings": [
+        "\\n[A-Z0-9_]+_IMAGE \\?= (?<depName>[^\\s:]+):(?<currentValue>[^\\s@]+)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "description": "Kubernetes version kubeconform validates against",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/(^|/)Makefile$/"
+      ],
+      "matchStrings": [
+        "KUBECONFORM_K8S_VERSION \\?= (?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "kubernetes/kubernetes",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    },
+    {
+      "description": "SOPS_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "SOPS_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "getsops/sops",
+      "datasourceTemplate": "github-releases"
+    },
+    {
+      "description": "AGE_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "AGE_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "FiloSottile/age",
+      "datasourceTemplate": "github-releases"
+    },
+    {
+      "description": "TERRAGRUNT_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "TERRAGRUNT_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "gruntwork-io/terragrunt",
+      "datasourceTemplate": "github-releases"
+    },
+    {
+      "description": "KIND_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "KIND_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "kubernetes-sigs/kind",
+      "datasourceTemplate": "github-releases"
+    },
+    {
+      "description": "HELM_DIFF_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "HELM_DIFF_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "databus23/helm-diff",
+      "datasourceTemplate": "github-releases"
+    },
+    {
+      "description": "TERRAFORM_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "TERRAFORM_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "hashicorp/terraform",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v?(?<version>.*)$"
+    },
+    {
+      "description": "TOFU_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "TOFU_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "opentofu/opentofu",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v?(?<version>.*)$"
+    },
+    {
+      "description": "JUST_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "JUST_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "casey/just",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v?(?<version>.*)$"
+    },
+    {
+      "description": "PRE_COMMIT_VERSION in the workflows",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "PRE_COMMIT_VERSION: \"?(?<currentValue>[^\"\\s]+)\"?"
+      ],
+      "depNameTemplate": "pre-commit/pre-commit",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v?(?<version>.*)$"
+    },
+    {
+      "description": "Helm 3 and Helm 4 in the helm workflow matrix (helm: [3.x.y, 4.x.y])",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "helm: \\[(?<currentValue>3\\.\\d+\\.\\d+),",
+        "helm: \\[3\\.\\d+\\.\\d+, (?<currentValue>4\\.\\d+\\.\\d+)\\]"
+      ],
+      "depNameTemplate": "helm/helm",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "One PR for all tool images in the Makefiles",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "groupName": "tool images"
+    },
+    {
+      "description": "Keep the Helm 3 matrix entry on Helm 3",
+      "matchDepNames": [
+        "helm/helm"
+      ],
+      "matchCurrentVersion": "<4.0.0",
+      "allowedVersions": "<4.0.0"
+    },
+    {
+      "description": "These downloads are pinned by checksum too",
+      "matchDepNames": [
+        "getsops/sops",
+        "FiloSottile/age",
+        "gruntwork-io/terragrunt"
+      ],
+      "prBodyNotes": [
+        "Update the matching `*_SHA256` next to the version in the workflows. CI fails closed until the checksum matches."
+      ]
+    }
+  ]
+}
